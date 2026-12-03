@@ -4,10 +4,20 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from harness.llm.anthropic import AnthropicLLM
 from harness.llm.claude_code import ClaudeCodeLLM
 from harness.llm.server_tools import ServerToolEvents
 from tests.test_claude_code_llm import _Client, _Creds, _sse, _StreamResponse
+
+try:
+    import anthropic  # noqa: F401
+
+    HAS_ANTHROPIC = True
+except ImportError:  # CI installs [dev] only; the ClaudeCodeLLM tests still run there
+    HAS_ANTHROPIC = False
+needs_anthropic = pytest.mark.skipif(not HAS_ANTHROPIC, reason="anthropic SDK not installed")
 
 WEB_SEARCH = {"type": "web_search_20250305", "name": "web_search", "max_uses": 3}
 
@@ -242,6 +252,7 @@ def _anthropic(monkeypatch) -> tuple[AnthropicLLM, _Messages]:
     return AnthropicLLM(model="claude-test"), messages
 
 
+@needs_anthropic
 async def test_anthropic_streams_text_once_and_reports_events(monkeypatch) -> None:
     llm, messages = _anthropic(monkeypatch)
     seen: list[dict] = []
@@ -253,6 +264,7 @@ async def test_anthropic_streams_text_once_and_reports_events(monkeypatch) -> No
     assert messages.calls[0]["tools"] == [WEB_SEARCH] and "on_event" not in messages.calls[0]
 
 
+@needs_anthropic
 async def test_anthropic_without_on_event_keeps_the_text_stream_path(monkeypatch) -> None:
     llm, messages = _anthropic(monkeypatch)
     text = [d async for d in llm.stream_complete("sys", [])]
@@ -260,6 +272,7 @@ async def test_anthropic_without_on_event_keeps_the_text_stream_path(monkeypatch
     assert "tools" not in messages.calls[0]
 
 
+@needs_anthropic
 async def test_anthropic_complete_replays_final_blocks_as_events(monkeypatch) -> None:
     llm, messages = _anthropic(monkeypatch)
     messages.final = _Final(
