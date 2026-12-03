@@ -21,6 +21,7 @@ from harness.llm.reasoning import (
     ReasoningEffort,
     validate_reasoning_effort,
 )
+from harness.llm.server_tools import OnEvent, ServerToolEvents
 
 CLAUDE_CODE_BETAS = os.environ.get(
     "CLAUDE_CODE_BETAS",
@@ -35,6 +36,9 @@ _cli_version_probed = False
 
 
 class ClaudeCodeLLM:
+    # stream_complete/complete accept on_event (see harness.llm.server_tools).
+    SERVER_TOOL_EVENTS = True
+
     def __init__(
         self,
         *,
@@ -129,10 +133,11 @@ class ClaudeCodeLLM:
         `stream=true` and accumulate the deltas.
         """
         max_tokens = int(kwargs.pop("max_tokens", self._max_tokens))
+        on_event = kwargs.pop("on_event", None)
         extra = self._request_extra(kwargs)
         parts: list[str] = []
         async for delta in self._iter_stream(
-            system, messages, max_tokens=max_tokens, extra=extra, source=source
+            system, messages, max_tokens=max_tokens, extra=extra, source=source, on_event=on_event
         ):
             parts.append(delta)
         text = "".join(parts)
@@ -149,9 +154,10 @@ class ClaudeCodeLLM:
         **kwargs: Any,
     ) -> AsyncGenerator[str, None]:
         max_tokens = int(kwargs.pop("max_tokens", self._max_tokens))
+        on_event = kwargs.pop("on_event", None)
         extra = self._request_extra(kwargs)
         async for delta in self._iter_stream(
-            system, messages, max_tokens=max_tokens, extra=extra, source=source
+            system, messages, max_tokens=max_tokens, extra=extra, source=source, on_event=on_event
         ):
             yield delta
 
@@ -188,11 +194,15 @@ class ClaudeCodeLLM:
         max_tokens: int,
         extra: dict[str, Any],
         source: str | None = None,
+        on_event: OnEvent | None = None,
     ) -> AsyncGenerator[str, None]:
         """Single source of truth: open Anthropic SSE stream, yield text
         deltas, populate `self.last_usage`. Auth refresh on 401/403
         happens before any delta is yielded so we never retry mid-stream.
+        With `on_event`, server-tool events (searches, results, citations,
+        stop reason) are reported alongside; see harness.llm.server_tools.
         """
+        events = ServerToolEvents(on_event) if on_event is not None else None
         payload = _build_payload(
             model=self._model,
             system=system,
@@ -230,6 +240,8 @@ class ClaudeCodeLLM:
                         continue
                     if not isinstance(obj, dict):
                         continue
+                    if events is not None:
+                        events.feed(obj)
                     otype = obj.get("type")
                     if otype == "content_block_delta":
                         delta = obj.get("delta")
@@ -384,6 +396,7 @@ def _build_payload(
         "stop_sequences",
         "thinking",
         "output_config",
+        "tools",
     ):
         if key in extra:
             payload[key] = extra[key]
