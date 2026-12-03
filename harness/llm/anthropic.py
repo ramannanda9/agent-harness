@@ -56,6 +56,7 @@ from harness.llm.reasoning import (
     ReasoningEffort,
     validate_reasoning_effort,
 )
+from harness.llm.server_tools import ServerToolEvents
 
 logger = logging.getLogger(__name__)
 
@@ -124,6 +125,9 @@ def _append_json_reminder(messages: list[dict]) -> list[dict]:
 
 
 class AnthropicLLM:
+    # stream_complete/complete accept on_event and tools (see harness.llm.server_tools).
+    SERVER_TOOL_EVENTS = True
+
     def __init__(
         self,
         *,
@@ -188,6 +192,7 @@ class AnthropicLLM:
         **kwargs: Any,
     ) -> dict:
         max_tokens = int(kwargs.pop("max_tokens", self._max_tokens))
+        on_event = kwargs.pop("on_event", None)
         json_mode = kwargs.get("response_format", {}).get("type") == "json_object"
         sys_blocks = _system_blocks(system, prompt_caching=self._prompt_caching)
         built_messages = _build_messages(messages, prompt_caching=self._prompt_caching)
@@ -205,7 +210,12 @@ class AnthropicLLM:
         if output_config is not None:
             request["output_config"] = output_config
 
+        if kwargs.get("tools"):
+            request["tools"] = kwargs["tools"]
+
         resp = await self._client.messages.create(**request)
+        if on_event is not None:
+            _replay_server_tool_events(resp, ServerToolEvents(on_event))
         usage = _extract_usage(resp.usage, resp.model or self._model)
         cost = _compute_cost(usage, self._cost_fn)
         if cost is not None:
@@ -226,6 +236,7 @@ class AnthropicLLM:
         source: str | None = None,
         **kwargs: Any,
     ) -> AsyncGenerator[str, None]:
+        on_event = kwargs.pop("on_event", None)
         json_mode = kwargs.get("response_format", {}).get("type") == "json_object"
         sys_blocks = _system_blocks(system, prompt_caching=self._prompt_caching)
         built_messages = _build_messages(messages, prompt_caching=self._prompt_caching)
@@ -243,11 +254,30 @@ class AnthropicLLM:
         if output_config is not None:
             request["output_config"] = output_config
 
+        if kwargs.get("tools"):
+            request["tools"] = kwargs["tools"]
+
         async with self._client.messages.stream(**request) as stream:
             yielded = False
-            async for text in stream.text_stream:
-                yielded = True
-                yield text
+            if on_event is None:
+                async for text in stream.text_stream:
+                    yielded = True
+                    yield text
+            else:  # same text, read from the raw events so tool events can be reported
+                events = ServerToolEvents(on_event)
+                async for event in stream:
+                    raw = _event_dict(event)
+                    if raw is None:
+                        continue
+                    events.feed(raw)
+                    delta = raw.get("delta") or {}
+                    if (
+                        raw.get("type") == "content_block_delta"
+                        and delta.get("type") == "text_delta"
+                    ):
+                        if delta.get("text"):
+                            yielded = True
+                            yield delta["text"]
 
             final = await stream.get_final_message()
             # Bedrock (AnthropicBedrock client) sometimes delivers the full
@@ -393,3 +423,35 @@ def _compute_cost(usage: dict, cost_fn: Callable[[dict], float] | None) -> float
     except Exception as e:
         logger.warning("cost_fn raised: %s — skipping cost for this call", e)
         return None
+
+
+def _event_dict(event: Any) -> dict | None:
+    """A raw stream event as a plain dict; the SDK's own helper events are skipped."""
+    if isinstance(event, dict):
+        return event
+    dump = getattr(event, "model_dump", None)
+    if dump is None:
+        return None
+    raw = dump()
+    # The SDK interleaves convenience events (text, citation, input_json, ...) with the raw
+    # ones; only the raw Messages API events are fed on.
+    raw_types = {
+        "message_start",
+        "message_delta",
+        "message_stop",
+        "content_block_start",
+        "content_block_delta",
+        "content_block_stop",
+    }
+    return raw if raw.get("type") in raw_types else None
+
+
+def _replay_server_tool_events(resp: Any, events: ServerToolEvents) -> None:
+    """Non-streaming: report the final message's tool blocks and citations as events."""
+    for index, block in enumerate(getattr(resp, "content", None) or []):
+        raw = block if isinstance(block, dict) else block.model_dump()
+        events.feed({"type": "content_block_start", "index": index, "content_block": raw})
+        events.feed({"type": "content_block_stop", "index": index})
+    reason = getattr(resp, "stop_reason", None)
+    if reason:
+        events.feed({"type": "message_delta", "delta": {"stop_reason": reason}})

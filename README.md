@@ -197,6 +197,32 @@ supports `none`, `minimal`, `low`, `medium`, `high`, and `xhigh`; Anthropic
 supports `low`, `medium`, `high`, `xhigh`, and `max` on compatible models.
 Unsupported provider/value combinations fail before the request is sent.
 
+### Server tools (web search) and their events
+
+`AnthropicLLM` and `ClaudeCodeLLM` forward `tools` to the Messages API, so
+Anthropic's server tools (such as web search) run inside the call. Pass
+`on_event` to see what they do while the text streams. Text still arrives as
+the string deltas; `on_event` receives normalized dicts alongside it
+(`harness.llm.server_tools`):
+
+```python
+seen = []
+async for delta in llm.stream_complete(
+    system, messages,
+    tools=[{"type": "web_search_20250305", "name": "web_search", "max_uses": 3}],
+    on_event=seen.append,
+):
+    ...
+# seen: {"type": "tool_use", "name": "web_search", "input": {"query": ...}}  before the search runs
+#       {"type": "tool_result", "name": "web_search", "results": [{"url", "title", "page_age"}]}
+#       {"type": "citation", "url": ..., "title": ..., "cited_text": ...}  sources the text cites
+#       {"type": "stop", "reason": "end_turn" | "pause_turn" | ...}
+```
+
+Show citations to your users when you display search-backed answers. Clients
+that support this set `SERVER_TOOL_EVENTS = True`, so callers can feature-detect
+it. Without `on_event`, both clients behave exactly as before.
+
 Credential-backed adapters can also plug into the same contract. This is the
 shape used for provider-specific subscription or OAuth flows without teaching
 agents about auth:
