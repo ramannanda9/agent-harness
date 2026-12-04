@@ -405,6 +405,10 @@ class AgentRuntime:
         annotation_store: Any | None = None,  # InMemoryAnnotationStore or compatible
         checkpoint_store: Any | None = None,  # FileCheckpointStore / RedisCheckpointStore
         steering_source_factory: Any | None = None,  # passed to each spawned BaseAgent
+        # Asks a human to approve a gated tool call (``AgentConfig.hitl_tools``):
+        # ``async (ApprovalRequest) -> ApprovalResponse``. None → the terminal
+        # prompt. Set it when there is no terminal: a web page, a chat app.
+        approver: Any | None = None,
         # ── Optional per-call-site LLM overrides ──────────────────────────────
         # Each defaults to ``llm`` when unset. The dispatch classifier and the
         # single-agent router both see only the goal + agent descriptions
@@ -439,6 +443,7 @@ class AgentRuntime:
         self._enable_otel = enable_otel
         self._annotation_store = annotation_store
         self._steering_source_factory = steering_source_factory
+        self._approver = approver
         # Auto-create a FileCheckpointStore if any agent uses hitl_tools or
         # checkpoint_every — zero-dep default, no configuration required.
         if checkpoint_store is None and any(
@@ -524,6 +529,7 @@ class AgentRuntime:
             llm=self._llm,
             checkpoint_store=self._checkpoint_store,
             steering_source_factory=self._steering_source_factory,
+            approver=self._approver,
         )
         from harness.events import EventType
         from harness.utils import fire
@@ -609,6 +615,7 @@ class AgentRuntime:
             llm=self._llm,
             checkpoint_store=self._checkpoint_store,
             steering_source_factory=self._steering_source_factory,
+            approver=self._approver,
         )
         return agent, tracer
 
@@ -741,6 +748,7 @@ class AgentRuntime:
                 llm=self._llm,
                 checkpoint_store=self._checkpoint_store,
                 steering_source_factory=self._steering_source_factory,
+                approver=self._approver,
             )
             for agent_id in self._agent_registry.all_ids()
         }

@@ -208,6 +208,7 @@ class BaseAgent:
         llm,
         checkpoint_store: Any | None = None,  # FileCheckpointStore / RedisCheckpointStore
         steering_source_factory: Any | None = None,  # (BaseAgent) -> async ctx mgr
+        approver: Any | None = None,  # async (ApprovalRequest) -> ApprovalResponse
     ) -> None:
         self.config = config
         self.role = config.role  # exposed for orchestrator planner prompt
@@ -235,6 +236,8 @@ class BaseAgent:
         # async context manager that, while active, may call agent.steer().
         # The agent owns the source's lifecycle — no live-instance registry.
         self._steering_source_factory = steering_source_factory
+        # Who approves gated tool calls. None → the terminal prompt.
+        self._approver = approver
         self._resume_key: str = (
             ""  # key printed in --resume banner; set by orchestrator to outer run_id
         )
@@ -1354,7 +1357,7 @@ class BaseAgent:
         if action.tool not in self.config.hitl_tools:
             return None
 
-        from harness.hitl import ApprovalRequest, is_allowed, request_approval
+        from harness.hitl import ApprovalRequest, ask_approver, is_allowed, request_approval
 
         if is_allowed(action.tool, action.args):
             return None  # fast-path: human already allowed this tool/prefix
@@ -1366,19 +1369,19 @@ class BaseAgent:
         # dropping the rest of the batch.
         await self._persist(state)
 
-        return await request_approval(
-            ApprovalRequest(
-                approval_id=action.approval_id,
-                run_id=self._resume_key,  # standalone: ckp_id; orchestrated: outer run_id
-                agent_id=self.config.agent_id,
-                tool=action.tool,
-                args=action.args,
-                step=state.step,
-                timestamp=datetime.now(timezone.utc).isoformat(),
-                resume_hint=self._hitl_resume_hint if not self._checkpoint_resume_enabled else None,
-            ),
-            self._guard,
+        req = ApprovalRequest(
+            approval_id=action.approval_id,
+            run_id=self._resume_key,  # standalone: ckp_id; orchestrated: outer run_id
+            agent_id=self.config.agent_id,
+            tool=action.tool,
+            args=action.args,
+            step=state.step,
+            timestamp=datetime.now(timezone.utc).isoformat(),
+            resume_hint=self._hitl_resume_hint if not self._checkpoint_resume_enabled else None,
         )
+        if self._approver is not None:
+            return await ask_approver(self._approver, req, self._guard)
+        return await request_approval(req, self._guard)
 
     async def _inject_human_guidance(self, assistant_message: str, correction: str) -> None:
         """Record a human correction in working memory.

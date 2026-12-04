@@ -190,3 +190,106 @@ async def test_enabled_resume_does_write_a_checkpoint_for_a_gated_tool(llm, memo
         await _drain(agent)
 
     assert "run-1:gated" in store.writes
+
+
+# ── A caller-supplied approver (no terminal) ─────────────────────────────────
+
+
+@pytest.fixture
+def clean_session_allow():
+    from harness import hitl
+
+    saved = set(hitl._session_allowed)
+    hitl._session_allowed.clear()
+    yield
+    hitl._session_allowed.clear()
+    hitl._session_allowed.update(saved)
+
+
+def _with_approver(llm, memory, tool, approver) -> BaseAgent:
+    agent = _agent(llm, memory, tool)
+    agent._approver = approver
+    return agent
+
+
+async def test_approver_replaces_the_terminal_prompt(llm, memory):
+    tool = RecordingTool()
+    seen = []
+
+    async def approver(req):
+        seen.append((req.tool, req.args, req.agent_id))
+        return ApprovalResponse(approval_id=req.approval_id, approved=True)
+
+    terminal = AsyncMock()
+    with patch("harness.hitl.request_approval", terminal):
+        await _drain(_with_approver(llm, memory, tool, approver))
+
+    assert terminal.await_count == 0, "the terminal must not be asked"
+    assert seen == [("echo", {"message": "hello"}, "gated")]
+    assert tool.calls == [{"message": "hello"}]
+
+
+async def test_approver_rejection_blocks_the_tool(llm, memory):
+    tool = RecordingTool()
+
+    async def approver(req):
+        return ApprovalResponse(approval_id=req.approval_id, approved=False)
+
+    events = await _drain(_with_approver(llm, memory, tool, approver))
+    assert tool.calls == []
+    observations = [e for e in events if e.type == EventType.OBSERVATION]
+    assert "rejected by human" in observations[0].payload["observation"].lower()
+
+
+@pytest.mark.parametrize("failure", ["raises", "wrong type"])
+async def test_an_approver_that_fails_counts_as_a_rejection(llm, memory, failure):
+    tool = RecordingTool()
+
+    async def approver(req):
+        if failure == "raises":
+            raise ConnectionError("page closed")
+        return True  # not an ApprovalResponse
+
+    await _drain(_with_approver(llm, memory, tool, approver))
+    assert tool.calls == [], "the gate fails closed"
+
+
+async def test_approver_session_allow_is_remembered(llm, memory, clean_session_allow):
+    from harness.hitl import is_session_allowed
+
+    async def approver(req):
+        return ApprovalResponse(approval_id=req.approval_id, approved=True, session_allow=True)
+
+    await _drain(_with_approver(llm, memory, RecordingTool(), approver))
+    assert is_session_allowed("echo", {"message": "anything"})
+
+
+async def test_runtime_hands_its_approver_to_the_agent(llm, memory):
+    from harness.runtime import AgentRegistry, AgentRuntime, ToolRegistry
+
+    tool = RecordingTool()
+    seen = []
+
+    async def approver(req):
+        seen.append(req.tool)
+        return ApprovalResponse(approval_id=req.approval_id, approved=True)
+
+    config = AgentConfig(
+        agent_id="gated",
+        role="r",
+        system_prompt="ReAct.",
+        allowed_tools=["echo"],
+        hitl_tools=["echo"],
+        max_steps=4,
+    )
+    runtime = AgentRuntime(
+        agent_registry=AgentRegistry().register(config),
+        tool_registry=ToolRegistry().register(tool),
+        memory=memory,
+        llm=llm,
+        checkpoint_store=InMemoryCheckpointStore(),
+        approver=approver,
+    )
+    [e async for e in runtime.run_agent_stream("gated", "do the thing")]
+    assert seen == ["echo"]
+    assert tool.calls == [{"message": "hello"}]
