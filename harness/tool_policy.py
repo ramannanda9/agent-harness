@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import uuid
 from dataclasses import dataclass
@@ -122,24 +123,46 @@ class ToolPolicyStore:
             self.path.chmod(0o600)
 
 
+SHELL_TOOLS = ("shell", "bash", "run", "exec")
+
+# A command with any of these does more than its first word says: chained
+# (; & | newline), substituted (` $( ), or redirected (< >). "Allow git" must
+# not also allow ``git log; rm -rf ~``.
+_COMPOUND = re.compile(r"[;&|`<>\n]|\$\(")
+
+
+def shell_command(args: dict[str, Any]) -> str:
+    return str(args.get("cmd") or args.get("command") or "").strip()
+
+
+def command_word(cmd: str) -> str | None:
+    """The word a prefix allow is scoped to, or None when the command is compound
+    (or empty): such a command is only ever allowed exactly as written."""
+    cmd = cmd.strip()
+    if not cmd or _COMPOUND.search(cmd):
+        return None
+    return cmd.split()[0]
+
+
 def match_for_tool_args(tool: str, args: dict[str, Any]) -> dict[str, Any]:
-    if tool in ("shell", "bash", "run", "exec"):
-        cmd = (args.get("cmd") or args.get("command") or "").strip()
-        prefix = cmd.split()[0] if cmd else None
-        return {"command_prefix": [prefix]} if prefix else {}
+    if tool in SHELL_TOOLS:
+        cmd = shell_command(args)
+        word = command_word(cmd)
+        return {"command_prefix": [word]} if word else {"command_exact": cmd}
     return {}
 
 
 def rule_matches(rule: ToolPolicyRule, tool: str, args: dict[str, Any]) -> bool:
     if rule.scope != "user" or rule.effect != "allow" or rule.tool != tool:
         return False
+    if "command_exact" in rule.match:
+        return shell_command(args) == rule.match["command_exact"]
     expected = rule.match.get("command_prefix")
     if expected is not None:
         if not isinstance(expected, list) or not expected:
             return False
-        cmd = (args.get("cmd") or args.get("command") or "").strip()
-        actual = cmd.split()[0] if cmd else None
-        return actual == expected[0]
+        actual = command_word(shell_command(args))
+        return actual is not None and actual == expected[0]
     return True
 
 

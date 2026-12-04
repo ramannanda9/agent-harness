@@ -30,8 +30,19 @@ Session allow:
   Typing  a  or  allow  approves the current call AND adds a (tool, prefix)
   key to a process-scoped allow-list.  For shell-like tools the prefix is the
   first word of the command arg (e.g. 'git'), so allowing 'git' doesn't also
-  allow 'rm'.  Subsequent calls matching the key skip checkpoint + banner.
+  allow 'rm'.  A compound command (``;``, ``&``, ``|``, backticks, ``$(``,
+  ``<``, ``>``, newlines) is allowed only exactly as written, so allowing
+  'git' doesn't allow ``git log; rm -rf ~`` either.
+  Subsequent calls matching the key skip checkpoint + banner.
   Use is_session_allowed(tool, args) to query the list from outside.
+
+Approving from somewhere other than a terminal:
+  Pass ``approver=`` to AgentRuntime (or BaseAgent): an async callable that
+  takes the ApprovalRequest and returns an ApprovalResponse, e.g. by showing
+  the request in a web page and waiting for a click. The budget clock is
+  suspended while it waits, and session / persistent allows it returns are
+  remembered exactly as the terminal prompt's are. An approver that raises
+  counts as a rejection: the gate fails closed.
 
 Persistent allow:
   Typing  A  or  always  approves the current call and writes a user-scoped
@@ -65,11 +76,15 @@ _session_allowed: set[tuple[str, str | None]] = set()
 
 
 def _session_key(tool: str, args: dict) -> tuple[str, str | None]:
-    """Return the (tool, prefix) key used for session-allow scoping."""
-    if tool in ("shell", "bash", "run", "exec"):
-        cmd = (args.get("cmd") or args.get("command") or "").strip()
-        prefix = cmd.split()[0] if cmd else None
-        return (tool, prefix)
+    """Return the (tool, prefix) key used for session-allow scoping. A compound
+    shell command (chained, substituted or redirected) keys to itself exactly,
+    so allowing it never allows anything else."""
+    from harness.tool_policy import SHELL_TOOLS, command_word, shell_command
+
+    if tool in SHELL_TOOLS:
+        cmd = shell_command(args)
+        word = command_word(cmd)
+        return (tool, word if word is not None else f"={cmd}")
     return (tool, None)
 
 
@@ -93,6 +108,8 @@ def is_allowed(tool: str, args: dict) -> bool:
 def _session_label(tool: str, args: dict) -> str:
     """Human-readable description of what 'a' would allow."""
     _, prefix = _session_key(tool, args)
+    if prefix and prefix.startswith("="):
+        return f"{tool} exactly `{prefix[1:]}`"
     return f"{tool} {prefix}" if prefix else tool
 
 
@@ -397,12 +414,42 @@ async def request_approval(
 
         print()
         resp = _parse_stdin(req.approval_id, raw)
-        if resp.session_allow:
-            _session_allowed.add(_session_key(req.tool, req.args))
-            print(f"  ✓ '{_session_label(req.tool, req.args)}' allowed for this session\n")
-        if resp.persistent_allow:
-            from harness.tool_policy import ToolPolicyStore
-
-            rule = ToolPolicyStore().add_allow_rule(tool=req.tool, args=req.args)
-            print(f"  ✓ '{_session_label(req.tool, req.args)}' always allowed ({rule.id})\n")
+        for line in remember_allow(req, resp):
+            print(f"  ✓ {line}\n")
         return resp
+
+
+def remember_allow(req: ApprovalRequest, resp: ApprovalResponse) -> list[str]:
+    """Record the session / persistent allow a response carries; what was allowed."""
+    done: list[str] = []
+    if not resp.approved:
+        return done
+    label = _session_label(req.tool, req.args)
+    if resp.session_allow:
+        _session_allowed.add(_session_key(req.tool, req.args))
+        done.append(f"'{label}' allowed for this session")
+    if resp.persistent_allow:
+        from harness.tool_policy import ToolPolicyStore
+
+        rule = ToolPolicyStore().add_allow_rule(tool=req.tool, args=req.args)
+        done.append(f"'{label}' always allowed ({rule.id})")
+    return done
+
+
+async def ask_approver(approver: Any, req: ApprovalRequest, guard: Any) -> ApprovalResponse:
+    """Ask a caller-supplied approver instead of the terminal. Fails closed."""
+    guard.suspend()
+    try:
+        resp = await approver(req)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — any failure to get an answer is a "no"
+        logger.warning("approver failed for %s: %r; rejecting", req.tool, exc)
+        return ApprovalResponse(approval_id=req.approval_id, approved=False)
+    finally:
+        guard.resume()
+    if not isinstance(resp, ApprovalResponse):
+        logger.warning("approver returned %r for %s; rejecting", type(resp).__name__, req.tool)
+        return ApprovalResponse(approval_id=req.approval_id, approved=False)
+    remember_allow(req, resp)
+    return resp
