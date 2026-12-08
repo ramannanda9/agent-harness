@@ -25,6 +25,8 @@ lance = [
     "pyarrow>=14",
     "sentence-transformers>=2.7",
 ]
+# Local text embeddings only (memory.embedders.LocalEmbedder), no vector store.
+embed = ["sentence-transformers>=2.7"]
 # Durable semantic store backed by Redis.
 redis = ["redis>=5.0"]
 # Convenience extras for users wiring real LLM clients.
