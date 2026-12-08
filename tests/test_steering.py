@@ -69,27 +69,28 @@ def _piped_router():
         yield router, pipe_in
 
 
+class _Stderr:
+    """Polls captured stderr for a warning the router thread prints: `_drain(seen)` waits
+    for it instead of sleeping and hoping it has been printed by then."""
+
+    def __init__(self, capsys, text: str) -> None:
+        self._capsys, self._text, self.err = capsys, text, ""
+
+    def __call__(self) -> bool:
+        self.err += self._capsys.readouterr().err
+        return self._text in self.err
+
+
 async def _drain(
-    predicate: Callable[[], bool] | None = None,
+    predicate: Callable[[], bool],
     *,
     timeout: float = 2.0,
     poll_interval: float = 0.01,
 ) -> None:
-    """Let the router process pending input.
-
-    Two modes:
-      - ``predicate`` given: poll until it returns True or ``timeout`` elapses.
-        Use this whenever the test has an observable post-condition (e.g.
-        ``lambda: len(received) >= 1``) — gives deterministic, fast results
-        even on loaded machines.
-      - ``predicate`` None: best-effort short sleep for tests that want to
-        verify a side effect (stderr warning) with no list to poll.
-
-    The old fixed-sleep behaviour was flaky under load.
+    """Let the router process pending input: poll until `predicate` (an observable
+    post-condition: a list grew, a warning was printed, see `_Stderr`) is True, or fail
+    after `timeout`. Never a fixed sleep: those were flaky on loaded CI runners.
     """
-    if predicate is None:
-        await asyncio.sleep(0.2)
-        return
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     while loop.time() < deadline:
@@ -406,10 +407,8 @@ async def test_router_unknown_prefix_warns(capsys):
         router.subscribe("a", lambda _t: None)
         await router.start()
         pipe_in.send_text("zzz: nope\r")
-        await _drain()
+        await _drain(_Stderr(capsys, "no subscriber for prefix 'zzz'"))
         await router.stop()
-    err = capsys.readouterr().err
-    assert "no subscriber for prefix 'zzz'" in err
 
 
 @pytest.mark.asyncio
@@ -418,14 +417,12 @@ async def test_router_unprefixed_with_no_catchall_warns(capsys):
         router.subscribe("a", lambda _t: None)
         await router.start()
         pipe_in.send_text("no prefix here\r")
-        await _drain()
+        await _drain(_Stderr(capsys, "no catch-all subscriber"))
         await router.stop()
-    err = capsys.readouterr().err
-    assert "no catch-all subscriber" in err
 
 
 @pytest.mark.asyncio
-async def test_router_unsubscribe_removes_subscription():
+async def test_router_unsubscribe_removes_subscription(capsys):
     """After unsubscribe, further input doesn't reach the old callback."""
     received: list[str] = []
     with _piped_router() as (router, pipe_in):
@@ -435,10 +432,10 @@ async def test_router_unsubscribe_removes_subscription():
         await _drain(lambda: len(received) >= 1)
         router.unsubscribe(sid)
         pipe_in.send_text("a: second\r")
-        # No subscriber after unsubscribe — fall back to the unconditional
-        # short sleep (no list to grow). The post-condition is the final
-        # `assert received == ["first"]`, which catches accidental delivery.
-        await _drain()
+        # No subscriber after unsubscribe: the router warns instead of delivering.
+        # Waiting for that warning means the line was processed, so the final
+        # assert really checks it wasn't delivered.
+        await _drain(_Stderr(capsys, "no subscriber for prefix 'a'"))
         await router.stop()
     assert received == ["first"]
 
