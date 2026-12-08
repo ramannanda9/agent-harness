@@ -1193,9 +1193,12 @@ class BaseAgent:
                     {
                         "role": "user",
                         "content": (
-                            "Your previous streamed JSON was incomplete or malformed. "
-                            "Return one complete valid ReAct JSON object now. Keep "
-                            "`thought` under 25 words."
+                            "Your previous reply was not the JSON object asked for "
+                            "(incomplete, or written as tool-call markup). Reply with one "
+                            "complete JSON object only, no XML or <invoke> tags: "
+                            '{"thought": ..., "action": ..., "args": {...}}, or '
+                            '{"thought": ..., "actions": [{"tool": ..., "args": {...}}]} '
+                            "for parallel calls. Keep `thought` under 25 words."
                         ),
                     },
                 ],
@@ -1482,7 +1485,53 @@ def _normalize_response(response: Any) -> dict | None:
     else:
         text = str(response).strip()
     parsed = _parse_action_json(text)
-    return parsed if _is_valid_react_response(parsed) else None
+    if _is_valid_react_response(parsed):
+        return parsed
+    return _salvage_tool_calls(text)
+
+
+def _salvage_tool_calls(text: str) -> dict | None:
+    """Recover tool calls written outside the ReAct object.
+
+    Claude models sometimes slip into tool-call markup and put the calls in it:
+    ``<invoke:search><parameter name="actions">[{"tool": "search", "args": {...}}]``.
+    The calls are right; only the wrapper is wrong. A list of ``{"tool", "args"}``
+    becomes ``actions`` and a lone one becomes ``action``. Unknown tool names are
+    caught when they run, like any other call. A list cut off mid-way (a truncated
+    stream) is not salvaged in part: the caller retries instead.
+    """
+    decoder = json.JSONDecoder()
+    broken_list = False
+    pos = 0
+    while True:
+        starts = [i for i in (text.find("[", pos), text.find("{", pos)) if i >= 0]
+        if not starts:
+            return None
+        start = min(starts)
+        pos = start + 1
+        try:
+            obj, _ = decoder.raw_decode(text, start)
+        except (json.JSONDecodeError, ValueError):
+            broken_list = broken_list or text[start] == "["
+            continue
+        if isinstance(obj, list) and obj and all(_is_tool_call(c) for c in obj):
+            actions = [{"tool": c["tool"], "args": c.get("args") or {}} for c in obj]
+            logger.info("Recovered %d tool call(s) written outside the ReAct JSON", len(actions))
+            return {"thought": "", "actions": actions}
+        if not broken_list and _is_tool_call(obj):
+            logger.info("Recovered a tool call written outside the ReAct JSON")
+            return {"thought": "", "action": obj["tool"], "args": obj.get("args") or {}}
+        # anything else: keep scanning, which also looks inside it (a wrapper around the list)
+
+
+def _is_tool_call(obj: Any) -> bool:
+    return (
+        isinstance(obj, dict)
+        and isinstance(obj.get("tool"), str)
+        and bool(obj["tool"].strip())
+        and isinstance(obj.get("args", {}), dict)
+        and not {"action", "actions"} & obj.keys()
+    )
 
 
 def _is_valid_react_response(response: Any) -> bool:
