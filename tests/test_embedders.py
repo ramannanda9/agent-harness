@@ -9,8 +9,7 @@ import types
 
 import pytest
 
-from memory import embedders
-from memory.embedders import LocalEmbedder, MockEmbedder, OpenAIEmbedder, embed_query
+from memory.embedders import LocalEmbedder, OpenAIEmbedder, embed_query
 
 
 def test_importing_embedders_needs_no_vector_store() -> None:
@@ -24,8 +23,15 @@ def test_the_lance_module_still_exports_them() -> None:
     from memory import episodic_lance
 
     assert episodic_lance.LocalEmbedder is LocalEmbedder
-    assert episodic_lance.MockEmbedder is MockEmbedder
-    assert episodic_lance.DIM_MINI == 384
+    assert episodic_lance.embed_query is embed_query
+
+
+def test_the_lance_store_needs_a_real_embedder() -> None:
+    pytest.importorskip("lancedb")
+    from memory.episodic_lance import LanceDBEpisodicStore
+
+    with pytest.raises(TypeError, match="embedder"):
+        LanceDBEpisodicStore(uri="./unused")  # no silent random vectors
 
 
 class FakeModel:
@@ -67,9 +73,15 @@ def test_the_query_prompt_goes_on_queries_only(fake_st) -> None:
     assert e._model.calls == [(["a note"], None), (["a question"], "Instruct: find it\nQuery: ")]
 
 
+class PlainEmbedder:
+    dim = 2
+
+    async def embed(self, texts):
+        return [[1.0, 0.0] for _ in texts]
+
+
 def test_without_a_query_form_queries_use_embed() -> None:
-    vecs = asyncio.run(embed_query(MockEmbedder(), ["q"]))
-    assert len(vecs) == 1 and len(vecs[0]) == embedders.DIM_MOCK
+    assert asyncio.run(embed_query(PlainEmbedder(), ["q"])) == [[1.0, 0.0]]
 
 
 def test_openai_dim_follows_the_model_and_dimensions() -> None:

@@ -15,7 +15,6 @@ Design decisions for performance:
 Embedder protocol is pluggable:
   - LocalEmbedder: sentence-transformers, no API cost (dim from the model)
   - OpenAIEmbedder: OpenAI, batched, costs money
-  - MockEmbedder: random vectors for testing
   (all in memory.embedders; search embeds with embed_query)
 
 Schema (Lance/Arrow):
@@ -47,13 +46,8 @@ import pyarrow as pa
 # Embedders live in memory.embedders (no pyarrow needed); re-exported here so
 # existing imports keep working.
 from memory.embedders import (  # noqa: F401
-    DIM_LARGE,
-    DIM_MINI,
-    DIM_MOCK,
-    DIM_OPENAI,
     Embedder,
     LocalEmbedder,
-    MockEmbedder,
     OpenAIEmbedder,
     embed_query,
 )
@@ -217,13 +211,14 @@ class LanceDBEpisodicStore:
     def __init__(
         self,
         uri: str = "./lance_episodic",
-        embedder: Embedder | None = None,
+        *,
+        embedder: Embedder,
         table_name: str = "episodes",
         flush_batch_size: int = 50,
         flush_interval_seconds: float = 5.0,
     ) -> None:
         self._uri = uri
-        self._embedder = embedder or MockEmbedder()
+        self._embedder = embedder
         self._table_name = table_name
         self._schema = _make_schema(self._embedder.dim)
         self._db = None

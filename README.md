@@ -525,8 +525,9 @@ client = redis.Redis(host="localhost", decode_responses=True)
 semantic = RedisSemanticStore(client, key_prefix="agent-harness:")
 
 # Episodic: LanceDB
+from memory.embedders import LocalEmbedder
 from memory.episodic_lance import LanceDBEpisodicStore
-episodic = LanceDBEpisodicStore(db_path="./lance_episodic")
+episodic = LanceDBEpisodicStore(uri="./lance_episodic", embedder=LocalEmbedder())
 
 memory = MemoryManager(semantic_store=semantic, episodic_store=episodic, llm=llm)
 ```

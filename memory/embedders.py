@@ -7,7 +7,9 @@ use them: LanceDBEpisodicStore, or a plain SQLite table with a cosine scan.
 
   - LocalEmbedder:  sentence-transformers on this machine, no API cost
   - OpenAIEmbedder: OpenAI's API, costs money
-  - MockEmbedder:   random vectors, for tests
+
+There is no random-vector stand-in here on purpose: a store built with one searches
+without error and returns nonsense. Tests bring their own fake.
 
 Queries vs documents: some models (Qwen3-Embedding, E5, BGE) want an
 instruction on the query only, e.g. "Instruct: <task>\\nQuery: ". Store text
@@ -19,16 +21,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import random
 from typing import Any, Protocol, runtime_checkable
 
 logger = logging.getLogger(__name__)
-
-# ── Embedding dimension constants ─────────────────────────────────────────────
-DIM_MINI = 384  # all-MiniLM-L6-v2 — fast, good quality
-DIM_LARGE = 768  # all-mpnet-base-v2 — slower, better quality
-DIM_OPENAI = 1536  # text-embedding-3-small
-DIM_MOCK = 64  # for tests
 
 OPENAI_DIMS = {
     "text-embedding-3-small": 1536,
@@ -49,15 +44,6 @@ async def embed_query(embedder: Embedder, texts: list[str]) -> list[list[float]]
     instruction prefix, say), otherwise its plain `embed`."""
     query = getattr(embedder, "embed_query", None)
     return await (query(texts) if query is not None else embedder.embed(texts))
-
-
-class MockEmbedder:
-    """Random embeddings — for tests and local dev without ML deps."""
-
-    dim = DIM_MOCK
-
-    async def embed(self, texts: list[str]) -> list[list[float]]:
-        return [[random.gauss(0, 1) for _ in range(self.dim)] for _ in texts]
 
 
 class LocalEmbedder:
@@ -131,7 +117,7 @@ class OpenAIEmbedder:
     ) -> None:
         self._model = model
         self._dimensions = dimensions
-        self.dim = dimensions or OPENAI_DIMS.get(model, DIM_OPENAI)
+        self.dim = dimensions or OPENAI_DIMS.get(model, 1536)
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
         import openai

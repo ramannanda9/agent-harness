@@ -246,18 +246,16 @@ async def main() -> None:
     lance_path = state_dir / "memory" / "lance_episodic"
 
     try:
-        from memory.episodic_lance import LanceDBEpisodicStore, LocalEmbedder, MockEmbedder
+        import sentence_transformers  # noqa: F401
+
+        from memory.episodic_lance import LanceDBEpisodicStore, LocalEmbedder
     except ImportError as e:
         print(f"ERROR: LanceDB episodic memory is not installed: {e}", file=sys.stderr)
         print('Install with: pip install -e ".[lance]"', file=sys.stderr)
         sys.exit(2)
 
-    try:
-        embedder = LocalEmbedder()
-        embedder_kind = "LocalEmbedder"
-    except Exception:
-        embedder = MockEmbedder()
-        embedder_kind = "MockEmbedder"
+    embedder = LocalEmbedder()
+    embedder_kind = "LocalEmbedder"
     episodic_store = LanceDBEpisodicStore(uri=str(lance_path), embedder=embedder)
     await episodic_store.initialize()
 
