@@ -426,3 +426,35 @@ def test_system_blocks_helper_respects_caching_flag():
 
     assert user_block_on.get("cache_control") == {"type": "ephemeral"}
     assert "cache_control" not in user_block_off
+
+
+async def test_json_mode_reminds_the_model_in_the_last_user_message():
+    """No response_format on Anthropic's API: without the reminder, Claude Code's own
+    system prompt can pull the model into its tool-call markup instead of JSON."""
+    body = _sse(
+        [
+            {"type": "message_start", "message": {"usage": {"input_tokens": 1}}},
+            {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "{}"}},
+            {"type": "message_delta", "usage": {"output_tokens": 1}},
+        ]
+    )
+    client = _Client([_StreamResponse(200, body), _StreamResponse(200, body)])
+    llm = ClaudeCodeLLM(
+        model="claude-sonnet-4-6",
+        credential_provider=_Creds(),
+        base_url="https://api.anthropic.com",
+        http_client=client,
+        user_agent="claude-cli/2.1.150 (external, cli)",
+    )
+    msgs = [{"role": "user", "content": "search for it"}]
+
+    await llm.complete(system=None, messages=msgs, response_format={"type": "json_object"})
+    [d async for d in llm.stream_complete(system=None, messages=msgs)]
+
+    def last_text(call):
+        return call["json"]["messages"][-1]["content"][-1]["text"]
+
+    assert last_text(client.calls[0]) == "search for it\nRespond with a JSON object only."
+    assert last_text(client.calls[1]) == "search for it"  # not asked for JSON
+    assert "response_format" not in client.calls[0]["json"]
+    assert msgs == [{"role": "user", "content": "search for it"}]  # caller's list untouched

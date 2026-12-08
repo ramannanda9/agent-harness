@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from harness.llm._streaming import aiter_sse_events, format_streaming_error, read_error_body
+from harness.llm.anthropic import _append_json_reminder
 from harness.llm.auth import (
     AnthropicClaudeCodeOAuthClient,
     AuthFileOAuthProvider,
@@ -134,10 +135,17 @@ class ClaudeCodeLLM:
         """
         max_tokens = int(kwargs.pop("max_tokens", self._max_tokens))
         on_event = kwargs.pop("on_event", None)
+        json_mode = _json_mode(kwargs)
         extra = self._request_extra(kwargs)
         parts: list[str] = []
         async for delta in self._iter_stream(
-            system, messages, max_tokens=max_tokens, extra=extra, source=source, on_event=on_event
+            system,
+            messages,
+            max_tokens=max_tokens,
+            extra=extra,
+            json_mode=json_mode,
+            source=source,
+            on_event=on_event,
         ):
             parts.append(delta)
         text = "".join(parts)
@@ -155,9 +163,16 @@ class ClaudeCodeLLM:
     ) -> AsyncGenerator[str, None]:
         max_tokens = int(kwargs.pop("max_tokens", self._max_tokens))
         on_event = kwargs.pop("on_event", None)
+        json_mode = _json_mode(kwargs)
         extra = self._request_extra(kwargs)
         async for delta in self._iter_stream(
-            system, messages, max_tokens=max_tokens, extra=extra, source=source, on_event=on_event
+            system,
+            messages,
+            max_tokens=max_tokens,
+            extra=extra,
+            json_mode=json_mode,
+            source=source,
+            on_event=on_event,
         ):
             yield delta
 
@@ -193,6 +208,7 @@ class ClaudeCodeLLM:
         *,
         max_tokens: int,
         extra: dict[str, Any],
+        json_mode: bool = False,
         source: str | None = None,
         on_event: OnEvent | None = None,
     ) -> AsyncGenerator[str, None]:
@@ -210,6 +226,7 @@ class ClaudeCodeLLM:
             max_tokens=max_tokens,
             extra=extra,
             prompt_caching=self._prompt_caching,
+            json_mode=json_mode,
         )
         payload["stream"] = True
         url = f"{self._base_url}/v1/messages"
@@ -370,6 +387,7 @@ def _build_payload(
     max_tokens: int,
     extra: dict[str, Any],
     prompt_caching: bool = True,
+    json_mode: bool = False,
 ) -> dict[str, Any]:
     instructions = system or ""
     input_messages: list[dict] = []
@@ -383,6 +401,11 @@ def _build_payload(
     built_messages = [_message_payload(message) for message in input_messages]
     if prompt_caching:
         _apply_last_user_cache_control(built_messages)
+    if json_mode:
+        # No response_format on Anthropic's API: say it in the last user message, as the
+        # anthropic adapter does. Without it, Claude Code's own system prompt can pull the
+        # model into its tool-call markup (<invoke ...>) instead of the JSON asked for.
+        built_messages = _append_json_reminder(built_messages)
     payload: dict[str, Any] = {
         "model": model,
         "max_tokens": max_tokens,
@@ -441,6 +464,11 @@ def _apply_last_user_cache_control(messages: list[dict]) -> None:
         if len(content) == 1 and content[0].get("type") == "text":
             content[0]["cache_control"] = {"type": "ephemeral"}
         break
+
+
+def _json_mode(kwargs: dict[str, Any]) -> bool:
+    fmt = kwargs.get("response_format")
+    return isinstance(fmt, dict) and fmt.get("type") == "json_object"
 
 
 def _message_payload(message: dict) -> dict[str, Any]:

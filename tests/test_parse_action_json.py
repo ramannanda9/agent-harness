@@ -133,3 +133,52 @@ class TestNormalizeResponse:
 
     def test_none_input_returns_none(self):
         assert _normalize_response(None) is None
+
+
+# ── tool calls written outside the ReAct object ───────────────────────────────
+
+# What Claude wrote in a real lookup run (Claude Code's tool-call markup, JSON inside).
+SLIP = (
+    '\n<invoke:search\n<parameter name="actions">'
+    '[{"tool":"search","args":{"query":"Oakhurst CA December snow","source":"web"}},'
+    '{"tool":"search","args":{"query":"Highway 41 chain requirements","source":"web"}}]'
+    "</parameter>\n</invoke>"
+)
+
+
+class TestSalvageToolCalls:
+    def test_calls_in_tool_call_markup_become_parallel_actions(self):
+        got = _normalize_response(SLIP)
+        assert got == {
+            "thought": "",
+            "actions": [
+                {"tool": "search", "args": {"query": "Oakhurst CA December snow", "source": "web"}},
+                {
+                    "tool": "search",
+                    "args": {"query": "Highway 41 chain requirements", "source": "web"},
+                },
+            ],
+        }
+
+    def test_a_lone_call_becomes_an_action(self):
+        got = _normalize_response(
+            '<invoke name="fetch">{"tool": "fetch", "args": {"url": "u"}}</invoke>'
+        )
+        assert got == {"thought": "", "action": "fetch", "args": {"url": "u"}}
+
+    def test_missing_args_are_empty(self):
+        assert _normalize_response('[{"tool": "now"}]')["actions"] == [{"tool": "now", "args": {}}]
+
+    def test_a_cut_off_list_is_not_half_run(self):
+        # a truncated stream: retry rather than run only the first call
+        assert _normalize_response(SLIP[:150]) is None
+
+    def test_a_real_react_object_wins(self):
+        text = '{"thought": "t", "action": "finish", "answer": "a"} [{"tool": "x", "args": {}}]'
+        assert _normalize_response(text)["action"] == "finish"
+
+    def test_things_that_are_not_calls_stay_unparseable(self):
+        assert _normalize_response('[{"tool": "", "args": {}}]') is None
+        assert _normalize_response('[{"tool": "x", "args": "nope"}]') is None
+        assert _normalize_response('{"thought": "done", "answer": "hello"}') is None
+        assert _normalize_response("[1, 2, 3]") is None
