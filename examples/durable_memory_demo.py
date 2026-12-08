@@ -60,20 +60,16 @@ async def _check_or_die_redis(redis_url: str):
 
 def _build_episodic(lance_path: str):
     try:
-        from memory.episodic_lance import LanceDBEpisodicStore, LocalEmbedder, MockEmbedder
+        import sentence_transformers  # noqa: F401
+
+        from memory.episodic_lance import LanceDBEpisodicStore, LocalEmbedder
     except ImportError as e:
-        print(f"ERROR: lancedb not installed: {e}", file=sys.stderr)
+        print(f"ERROR: lancedb or sentence-transformers not installed: {e}", file=sys.stderr)
         print('  Run: pip install -e ".[lance]"', file=sys.stderr)
         sys.exit(2)
 
-    # Prefer LocalEmbedder if sentence-transformers is installed — gives real
-    # semantic similarity. Fall back to MockEmbedder so the demo still runs.
-    try:
-        embedder = LocalEmbedder()
-        embedder_kind = "LocalEmbedder (sentence-transformers, real similarity)"
-    except Exception:
-        embedder = MockEmbedder()
-        embedder_kind = "MockEmbedder (random vectors — similarity scores meaningless)"
+    embedder = LocalEmbedder()
+    embedder_kind = f"LocalEmbedder ({embedder.model_name})"
     return LanceDBEpisodicStore(uri=lance_path, embedder=embedder), embedder_kind
 
 

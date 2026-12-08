@@ -13,14 +13,14 @@ Design decisions for performance:
      Storage path can point at S3/GCS for distributed access (Lance supports this)
 
 Embedder protocol is pluggable:
-  - LocalEmbedder: sentence-transformers, no API cost, ~384 dims
-  - APIEmbedder: OpenAI/Cohere, batched, higher quality, costs money
-  - MockEmbedder: random vectors for testing
+  - LocalEmbedder: sentence-transformers, no API cost (dim from the model)
+  - OpenAIEmbedder: OpenAI, batched, costs money
+  (all in memory.embedders; search embeds with embed_query)
 
 Schema (Lance/Arrow):
   episode_id   string
   text         string
-  embedding    fixed_size_list<float32>[384]
+  embedding    fixed_size_list<float32>[embedder.dim]
   metadata     string (JSON)
   timestamp    float64 (unix)
   agent_id     string
@@ -40,96 +40,19 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
 
 import pyarrow as pa
 
+# Embedders live in memory.embedders (no pyarrow needed); re-exported here so
+# existing imports keep working.
+from memory.embedders import (  # noqa: F401
+    Embedder,
+    LocalEmbedder,
+    OpenAIEmbedder,
+    embed_query,
+)
+
 logger = logging.getLogger(__name__)
-
-# ── Embedding dimension constants ─────────────────────────────────────────────
-DIM_MINI = 384  # all-MiniLM-L6-v2 — fast, good quality
-DIM_LARGE = 768  # all-mpnet-base-v2 — slower, better quality
-DIM_OPENAI = 1536  # text-embedding-3-small
-DIM_MOCK = 64  # for tests
-
-
-# ── Embedder Protocol ─────────────────────────────────────────────────────────
-
-
-@runtime_checkable
-class Embedder(Protocol):
-    dim: int
-
-    async def embed(self, texts: list[str]) -> list[list[float]]: ...
-
-
-# ── Embedder Implementations ──────────────────────────────────────────────────
-
-
-class MockEmbedder:
-    """Random embeddings — for tests and local dev without ML deps."""
-
-    dim = DIM_MOCK
-
-    async def embed(self, texts: list[str]) -> list[list[float]]:
-        import random
-
-        return [[random.gauss(0, 1) for _ in range(self.dim)] for _ in texts]
-
-
-class LocalEmbedder:
-    """
-    sentence-transformers — zero API cost, runs on CPU.
-    pip install sentence-transformers
-    First call downloads model (~90MB for MiniLM).
-    Subsequent calls: ~5ms per batch on CPU, ~0.5ms on GPU.
-    """
-
-    dim = DIM_MINI
-
-    def __init__(self, model_name: str = "all-MiniLM-L6-v2") -> None:
-        self._model_name = model_name
-        self._model = None  # lazy load
-
-    def _load(self):
-        if self._model is None:
-            from sentence_transformers import SentenceTransformer
-
-            self._model = SentenceTransformer(self._model_name)
-            logger.info("Loaded embedding model: %s (dim=%d)", self._model_name, self.dim)
-
-    async def embed(self, texts: list[str]) -> list[list[float]]:
-        self._load()
-        loop = asyncio.get_event_loop()
-        embeddings = await loop.run_in_executor(
-            None, lambda: self._model.encode(texts, convert_to_numpy=True).tolist()
-        )
-        return embeddings
-
-
-class OpenAIEmbedder:
-    """
-    OpenAI embeddings — higher quality, costs money.
-    pip install openai
-    Batched: max 2048 texts per API call.
-    """
-
-    dim = DIM_OPENAI
-
-    def __init__(self, model: str = "text-embedding-3-small") -> None:
-        self._model = model
-
-    async def embed(self, texts: list[str]) -> list[list[float]]:
-        import openai
-
-        client = openai.AsyncOpenAI()
-        # batch in chunks of 2048
-        all_embeddings = []
-        for i in range(0, len(texts), 2048):
-            chunk = texts[i : i + 2048]
-            resp = await client.embeddings.create(input=chunk, model=self._model)
-            all_embeddings.extend([e.embedding for e in resp.data])
-        return all_embeddings
 
 
 # ── Write Buffer ──────────────────────────────────────────────────────────────
@@ -288,13 +211,14 @@ class LanceDBEpisodicStore:
     def __init__(
         self,
         uri: str = "./lance_episodic",
-        embedder: Embedder | None = None,
+        *,
+        embedder: Embedder,
         table_name: str = "episodes",
         flush_batch_size: int = 50,
         flush_interval_seconds: float = 5.0,
     ) -> None:
         self._uri = uri
-        self._embedder = embedder or MockEmbedder()
+        self._embedder = embedder
         self._table_name = table_name
         self._schema = _make_schema(self._embedder.dim)
         self._db = None
@@ -480,7 +404,7 @@ class LanceDBEpisodicStore:
         if self._table is None:
             return []
 
-        query_embeddings = await self._embedder.embed([query])
+        query_embeddings = await embed_query(self._embedder, [query])
         query_vec = query_embeddings[0]
 
         loop = asyncio.get_event_loop()
