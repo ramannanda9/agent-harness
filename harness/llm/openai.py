@@ -49,6 +49,7 @@ import logging
 from collections.abc import AsyncGenerator, Callable
 from typing import Any
 
+from harness.llm.content import has_images, to_openai_chat
 from harness.llm.reasoning import (
     OPENAI_REASONING_EFFORTS,
     ReasoningEffort,
@@ -361,10 +362,15 @@ def _lookup_openai_context_window(model: str) -> int:
 
 
 def _prepend_system(system: str | None, messages: list[dict]) -> list[dict]:
-    """If a separate system prompt is provided, inject it as the first message."""
+    """If a separate system prompt is provided, inject it as the first message. Content
+    with images becomes OpenAI's text and image_url parts; text stays a string."""
+    converted = [
+        {**m, "content": to_openai_chat(m["content"])} if has_images(m.get("content")) else m
+        for m in messages
+    ]
     if not system:
-        return list(messages)
-    return [{"role": "system", "content": system}, *messages]
+        return converted
+    return [{"role": "system", "content": system}, *converted]
 
 
 def _headers_dict(raw: Any) -> dict[str, str]:

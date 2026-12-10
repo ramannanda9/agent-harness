@@ -17,6 +17,7 @@ from harness.llm.auth import (
     AuthFileOAuthProvider,
     OAuthCredential,
 )
+from harness.llm.content import as_text, to_anthropic
 from harness.llm.reasoning import (
     ANTHROPIC_REASONING_EFFORTS,
     ReasoningEffort,
@@ -447,12 +448,11 @@ def _system_blocks(system: str | None, *, prompt_caching: bool = True) -> list[d
 
 
 def _apply_last_user_cache_control(messages: list[dict]) -> None:
-    """Add cache_control to the last user message's content block (string only).
+    """Add cache_control to the last user message's last content block.
 
     This marks the current task/goal as cacheable so repeated ReAct steps
-    that share the same leading conversation prefix benefit from the cache.
-    Only mutates messages whose last user-role entry has a plain-string
-    content block (skips multimodal / already-list content).
+    that share the same leading conversation prefix benefit from the cache;
+    with images, the block after them, so they're cached too.
     """
     for message in reversed(messages):
         if message.get("role") != "user":
@@ -461,8 +461,8 @@ def _apply_last_user_cache_control(messages: list[dict]) -> None:
         if not isinstance(content, list):
             break
         # content is already a list of blocks from _message_payload
-        if len(content) == 1 and content[0].get("type") == "text":
-            content[0]["cache_control"] = {"type": "ephemeral"}
+        if content:
+            content[-1]["cache_control"] = {"type": "ephemeral"}
         break
 
 
@@ -475,13 +475,8 @@ def _message_payload(message: dict) -> dict[str, Any]:
     role = message.get("role", "user")
     if role not in {"user", "assistant"}:
         role = "user"
-    return {
-        "role": role,
-        "content": [{"type": "text", "text": _content_to_text(message.get("content", ""))}],
-    }
+    return {"role": role, "content": to_anthropic(message.get("content", ""))}
 
 
 def _content_to_text(content: Any) -> str:
-    if isinstance(content, str):
-        return content
-    return str(content)
+    return as_text(content)
