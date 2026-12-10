@@ -48,10 +48,12 @@ not read this record as a complete snapshot of a process:
 
 - **Steering.** ``BaseAgent._steering`` is an in-process ``asyncio.Queue``.
   Guidance queued but not yet drained is lost when the process dies.
-- **Tool execution is at-least-once.** No tool carries an idempotency key, so
-  an action that was approved but whose observation never landed is re-executed
-  on resume. ``ActionState.attempts`` records how often that has happened so a
-  crash-loop can be capped rather than repeated forever.
+- **Tool execution is at-least-once unless the tool says otherwise.** An action
+  that was started but whose observation never landed is re-executed on resume,
+  with the same idempotency key for tools that accept one; tools can instead
+  check whether it already happened or have the approver decide (``on_resume``,
+  see ``BaseAgent._settle_retry``). ``ActionState.attempts`` records how often a
+  call was started, so a crash-loop is visible.
 - **Session allow-lists.** ``harness.hitl`` keeps ``a``/session-allow decisions
   in a process-local set; only ``A``/always-allow reaches the durable policy
   store. A resumed run re-prompts for session-allowed tools.

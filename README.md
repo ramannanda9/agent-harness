@@ -51,7 +51,8 @@ harness/hitl.py             HITL approval gate — interactive CLI, session-allo
 harness/tool_policy.py      Persistent tool policy — user-scoped allow rules, CLI management
 harness/console.py          ConsoleRenderer — centralised BusEvent formatting + render_budget helper
 harness/steering.py         Async steering — agent.steer(text), StdinRouter pub/sub, FileSteer, factory helpers
-harness/checkpoint.py       CheckpointStore + _ResumeHint + maybe_resume_key — pluggable run-state persistence (file + Redis); auto-resume built into dispatch_stream / run_stream
+harness/checkpoint.py       CheckpointStore + _ResumeHint + maybe_resume_key — pluggable run-state persistence (file + Redis): step logs, atomic snapshots, leases; auto-resume built into dispatch_stream / run_stream
+harness/runlog.py           RunLog — a run as an append-only log of states: delta memory, fold, history, fork
 harness/runstate.py         RunState / OrchestratorState — the explicit, serializable position of a run: step + phase, per-action and per-task status, budget, failure reason
 harness/otel.py             OTELHook — OpenTelemetry span exporter (opt-in)
 harness/executor_bridge.py  ExecutorBridge + ExecutorTool — controlled subprocess launcher with optional Docker sandboxing
@@ -1703,18 +1704,21 @@ you just don't get crash-resume.
 
 ### Step-level checkpointing
 
-Enable periodic crash-resume independent of HITL:
+Enable crash-resume independent of HITL:
 
 ```python
 AgentConfig(
     agent_id="long_runner",
     ...
-    checkpoint_every=3,   # checkpoint before every 3rd step (0 = disabled)
+    checkpoint_every=1,   # any value > 0 makes AgentRuntime create a store
 )
 ```
 
-The same `CheckpointStore` is used for both HITL and step checkpoints. Resume
-works with `runtime.resume(key)` regardless of how the checkpoint was created.
+With either built-in store, every phase transition is recorded (see *The step
+log* below), so `checkpoint_every` only asks `AgentRuntime` to create a store.
+A custom store that only implements `read` / `write` / `delete` keeps the old
+behaviour: one snapshot, rewritten before every N-th step and every HITL
+prompt. Resume works with `runtime.resume(key)` either way.
 
 ### Checkpoint namespacing
 
@@ -1722,7 +1726,7 @@ Each agent writes to its own key so orchestrated runs never overwrite each other
 
 | Path | Checkpoint key | Stored at |
 |---|---|---|
-| Single-agent (`run_agent`, `run_routed`) | `<run_id>:<agent_id>` | `~/.agent-harness/checkpoints/<run_id>:<agent_id>.json` |
+| Single-agent (`run_agent`, `run_routed`) | `<run_id>:<agent_id>` | `~/.agent-harness/checkpoints/<run_id>:<agent_id>.log` |
 | Orchestrated (`run`, `run_stream`) | `<run_id>` (orchestrator) + `<run_id>:<task_id>:<agent_id>` (each task) | one file per task, one file for the orchestrator |
 
 Orchestrated agent keys carry the **task id** because a plan may name the same
@@ -1741,8 +1745,7 @@ deleted on clean `DONE`.
 A checkpoint is a `RunState` (`harness/runstate.py`): where the run is (`step`
 plus a `think / approve / act / observe` phase), the actions of the current
 step with per-action status, the full `WorkingMemory`, the budget so far, and —
-if it failed — why. It is written before every HITL prompt and (if
-`checkpoint_every > 0`) at each periodic step.
+if it failed — why.
 
 Resuming is not a separate code path: the loop loads the state and keeps
 advancing it, so a run that died partway through a batch of approvals comes
@@ -1752,6 +1755,58 @@ Recorded spending is restored, so a resumed run cannot start its budget over.
 The exception is a run that failed *because* of the budget — restoring the
 guard that just tripped would fail again at the same point, so the raised
 `GuardrailConfig` is allowed to take effect instead.
+
+### The step log
+
+With `FileCheckpointStore` or `RedisCheckpointStore`, an agent run is an
+append-only log (`harness/runlog.py`), one record per phase transition and one
+per tool result as it lands. Each record holds the `RunState` and the working
+memory added since the record before (in full after summarization, and every
+20 records). So:
+
+- **A crash loses nothing that finished.** Resume continues from the last
+  transition: a model response, or any tool result that landed, is not redone.
+- **A torn write is harmless.** Files get one `write` + `fsync` per record; a
+  partial last line is dropped on load. Orchestrator snapshots are written to a
+  temporary file and renamed into place.
+- **One owner per run.** Driving a run takes a lease: an `flock` the OS releases
+  when the process dies, or a Redis `SET NX PX` renewed while the run is live.
+  A second resume of a run that is still going raises `RunInUse`.
+- **History and fork.** Set `keep_history=True` on the agent to keep a finished
+  run's log. `await runtime.history(ckp_id)` lists `{seq, at, step, phase}`;
+  `await runtime.fork(ckp_id, seq)` starts a new run from that record and
+  returns its ckp_id, for `runtime.resume_agent(...)`. Nothing before `seq`
+  runs again; the original log is untouched.
+
+**Tool calls interrupted by a crash.** A call that was started but whose result
+was not recorded may or may not have taken effect. Each tool says what to do:
+
+```python
+class Charge:
+    name = "charge"
+    accepts_idempotency_key = True   # execute(..., idempotency_key=...) on every attempt
+    on_resume = "rerun"              # default: run again (with the same key)
+
+class SendEmail:
+    name = "email"
+    accepts_idempotency_key = True
+    on_resume = "check"              # ask the tool first
+    async def already_done(self, key, args):
+        return await outbox.receipt(key)   # not None → used as the result, not re-sent
+
+class Transfer:
+    name = "transfer"
+    on_resume = "ask"                # the approver decides whether to run it again
+```
+
+The key is the same on the first attempt and every retry
+(`<ckp_id>:<step>:<index>`), so an API that takes idempotency keys drops the
+repeat. Read-only tools need nothing: running them again is harmless.
+
+`tests/test_crash_resume.py` crashes a run at every record it writes, including
+midway through a batch of parallel calls, resumes it, and checks the answer and
+memory match a run that never crashed and that keyed and checked tools took
+effect exactly once.
 
 > **Checkpoints from before 0.13 cannot be resumed.** They predate per-action
 > and per-task status, so there is no honest way to reconstruct where such a

@@ -41,6 +41,7 @@ from typing import Any
 from harness.checkpoint import _ResumeHint
 from harness.events import BusEvent, EventType
 from harness.llm.reasoning import ReasoningEffort, validate_reasoning_effort
+from harness.runlog import RunLog, supports_log
 from harness.runstate import ActionState, ActionStatus, ErrorKind, Phase, RunState
 from harness.skills import Skill
 from harness.utils import fire
@@ -115,7 +116,14 @@ class AgentConfig:
     # 0 or a negative value to disable the cap.
     max_observation_chars: int = 20_000
     hitl_tools: list[str] = None  # tools requiring human approval; None = no HITL
-    checkpoint_every: int = 0  # write a resumable checkpoint every N steps; 0 = disabled
+    # With a store that keeps a log (both built-in stores do), every phase
+    # transition is recorded and this only asks AgentRuntime to create a store.
+    # With a snapshot-only store, a checkpoint is written every N steps.
+    # 0 = no periodic checkpoints (HITL gates still write one).
+    checkpoint_every: int = 0
+    # Keep a finished run's log instead of deleting it, so it can be listed
+    # and forked (AgentRuntime.history / fork).
+    keep_history: bool = False
     # Cache tool results within a single run, keyed by (tool_name, args).
     # Opt-in because not every tool is idempotent — a tool may also veto
     # caching for itself by exposing ``cacheable = False`` on its instance.
@@ -224,6 +232,9 @@ class BaseAgent:
         self._task: str = ""
         self._last_think_error: str | None = None
         self._ckp_id: str = ""  # checkpoint key — unique per agent per run
+        # The run's log, when the store keeps one (see harness/runlog.py);
+        # None means snapshot-only persistence.
+        self._log: RunLog | None = None
         # Set by the orchestrator to the task id, so two tasks driven by the
         # same agent_id in one run write to distinct checkpoint keys instead of
         # overwriting each other.
@@ -390,7 +401,8 @@ class BaseAgent:
             memory=self._working_memory.to_dict(),
         )
 
-        async with source_cm:
+        async with self._lease(), source_cm:
+            await self._open_log(fresh=True)
             async with _ResumeHint(
                 self._resume_key,
                 self._checkpoint_store,
@@ -490,7 +502,8 @@ class BaseAgent:
             if self._steering_source_factory is not None
             else contextlib.nullcontext()
         )
-        async with source_cm:
+        async with self._lease(), source_cm:
+            await self._open_log(fresh=False)
             async with _ResumeHint(
                 self._resume_key,
                 self._checkpoint_store,
@@ -616,9 +629,16 @@ class BaseAgent:
         state or load a stored one, then drive it. There is no separate resume
         implementation to fall out of step with this one.
         """
+        await self._record(state)  # where the run starts, or resumes, from
         while not state.is_terminal:
             async for event in self._advance(state):
                 yield event
+            # Every transition is a record, so a crash resumes from the last
+            # phase that finished rather than the last periodic checkpoint.
+            # Terminal states are not: a finished run's log is deleted (unless
+            # kept), and a failed one resumes from where it was still running.
+            if not state.is_terminal or (state.phase is Phase.DONE and self.config.keep_history):
+                await self._record(state)
 
     async def _advance(self, state: RunState) -> AsyncGenerator[BusEvent, None]:
         """Run exactly one phase."""
@@ -653,9 +673,42 @@ class BaseAgent:
     async def _persist(self, state: RunState) -> None:
         if self._checkpoint_store is None or not self._checkpoint_resume_enabled:
             return
-        state.memory = self._working_memory.to_dict()
-        state.budget = self._guard.snapshot() if hasattr(self._guard, "snapshot") else None
-        await self._checkpoint_store.write(self._ckp_id, state.to_dict())
+
+        def snapshot() -> dict:
+            state.memory = self._working_memory.to_dict()
+            state.budget = self._guard.snapshot() if hasattr(self._guard, "snapshot") else None
+            return state.to_dict()
+
+        if self._log is not None:
+            await self._log.write(snapshot)
+        else:
+            await self._checkpoint_store.write(self._ckp_id, snapshot())
+
+    async def _record(self, state: RunState) -> None:
+        """Persist a transition. Only with a log: a snapshot-only store keeps its
+        periodic checkpoints, since each write there replaces the last."""
+        if self._log is not None:
+            await self._persist(state)
+
+    async def _open_log(self, *, fresh: bool) -> None:
+        """Start (or, resuming, continue) this run's log when the store keeps one."""
+        store = self._checkpoint_store
+        if store is None or not self._checkpoint_resume_enabled or not supports_log(store):
+            self._log = None
+            return
+        if fresh:
+            await store.delete(self._ckp_id)  # a reused run id starts over, as a write did
+        self._log = RunLog(store, self._ckp_id)
+        if not fresh:
+            await self._log.open()
+
+    def _lease(self):
+        """Hold this run exclusively while driving it, if the store can."""
+        store = self._checkpoint_store
+        lease = getattr(store, "lease", None)
+        if store is None or not self._checkpoint_resume_enabled or not callable(lease):
+            return contextlib.nullcontext()
+        return lease(self._ckp_id)
 
     # ── THINK ─────────────────────────────────────────────────────────────────
 
@@ -680,7 +733,11 @@ class BaseAgent:
         async for guidance_event in self._drain_steering(state.step):
             yield guidance_event
 
-        if self.config.checkpoint_every > 0 and state.step % self.config.checkpoint_every == 0:
+        if (
+            self._log is None
+            and self.config.checkpoint_every > 0
+            and state.step % self.config.checkpoint_every == 0
+        ):
             await self._persist(state)
 
         # Think — yields TOKEN events when the LLM client supports streaming.
@@ -849,10 +906,10 @@ class BaseAgent:
     async def _phase_act(self, state: RunState) -> AsyncGenerator[BusEvent, None]:
         """Run every approved action.
 
-        A step is executed at most once per attempt but not exactly once: no
-        tool here carries an idempotency key, so an action approved and started
-        before a crash is re-run on resume. ``ActionState.attempts`` records
-        that so a crash loop is visible rather than silent.
+        An action approved and started before a crash is decided on resume by
+        its tool's ``on_resume`` (see :meth:`_settle_retry`): by default it runs
+        again, with the same idempotency key for tools that accept one.
+        ``ActionState.attempts`` records each start so a crash loop is visible.
         """
         for action in state.actions:
             if action.status is ActionStatus.REJECTED:
@@ -885,12 +942,36 @@ class BaseAgent:
         a single gather.
         """
         streaming: list[tuple[ActionState, Any]] = []
-        plain: list[ActionState] = []
         plain_tasks: list[Any] = []
 
+        # A call already started once may have taken effect before the run
+        # stopped. Each tool says what that means (``on_resume``); calls it
+        # settles are not run again.
+        tools: dict[int, Any] = {}
+        for action in actions:
+            tool = tools[id(action)] = self._tool_for_invocation(action.tool)
+            if action.attempts > 0 and not hasattr(tool, "execute_stream"):
+                await self._settle_retry(state, action, tool)
+        actions = [a for a in actions if a.status is ActionStatus.APPROVED]
         for action in actions:
             action.attempts += 1
-            tool = self._tool_for_invocation(action.tool)
+        # Recorded before anything runs: a crash from here on resumes knowing
+        # these calls were started.
+        await self._record(state)
+
+        async def land(action: ActionState, value: Any) -> None:
+            action.observation = value
+            action.status = ActionStatus.EXECUTED
+            await self._record(state)
+
+        async def run_plain(action: ActionState, tool: Any) -> None:
+            value = await self._execute_tool(
+                action.tool, action.args, tool=tool, idempotency_key=self._call_key(state, action)
+            )
+            await land(action, value)
+
+        for action in actions:
+            tool = tools[id(action)]
             if tool is not None and hasattr(tool, "execute_stream"):
                 self._prepare_delegation(tool)
                 # A delegation that started before a crash carries the id of
@@ -908,8 +989,7 @@ class BaseAgent:
                     )
                 )
             else:
-                plain.append(action)
-                plain_tasks.append(self._execute_tool(action.tool, action.args, tool=tool))
+                plain_tasks.append(run_plain(action, tool))
 
         if streaming:
             from harness.streaming import fan_in
@@ -937,19 +1017,68 @@ class BaseAgent:
                     else:
                         # Streaming tools yield exactly one non-BusEvent
                         # terminal value — the observation the parent records.
-                        streaming[idx][0].observation = item
-                plain_results = await plain_future if plain_future is not None else []
+                        await land(streaming[idx][0], item)
+                if plain_future is not None:
+                    await plain_future
             except Exception:
                 if plain_future is not None:
                     plain_future.cancel()
                 raise
-        else:
-            plain_results = await asyncio.gather(*plain_tasks) if plain_tasks else []
+        elif plain_tasks:
+            await asyncio.gather(*plain_tasks)
 
-        for action, value in zip(plain, plain_results, strict=False):
-            action.observation = value
         for action in actions:
             action.status = ActionStatus.EXECUTED
+
+    def _call_key(self, state: RunState, action: ActionState) -> str:
+        """The same key every time this call is attempted, across resumes."""
+        index = next(i for i, a in enumerate(state.actions) if a is action)
+        return f"{self._ckp_id}:{state.step}:{index}"
+
+    async def _settle_retry(self, state: RunState, action: ActionState, tool: Any) -> None:
+        """Decide a call that was started before the run stopped.
+
+        ``on_resume`` on the tool:
+
+        - ``"rerun"`` (default): run it again. Tools with
+          ``accepts_idempotency_key`` get the same key as the first attempt.
+        - ``"check"``: ``await tool.already_done(key, args)``; a result other than
+          ``None`` is taken as the observation and the call is not repeated.
+        - ``"ask"``: the approver decides whether to run it again.
+        """
+        policy = getattr(tool, "on_resume", "rerun")
+        key = self._call_key(state, action)
+        if policy == "check":
+            done = await tool.already_done(key, action.args)
+            if done is None:
+                return
+            action.observation = done
+        elif policy == "ask":
+            from harness.hitl import ApprovalRequest, ask_approver, request_approval
+
+            req = ApprovalRequest(
+                approval_id=str(uuid.uuid4()),
+                run_id=self._resume_key,
+                agent_id=self.config.agent_id,
+                tool=action.tool,
+                args=action.args,
+                step=state.step,
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                note="This call may already have run before the run stopped. Run it again?",
+            )
+            if self._approver is not None:
+                answer = await ask_approver(self._approver, req, self._guard)
+            else:
+                answer = await request_approval(req, self._guard)
+            if answer.approved and not answer.correction:
+                return
+            action.observation = "Not run again after the run stopped: " + (
+                answer.correction or "the human declined"
+            )
+        else:
+            return
+        action.status = ActionStatus.EXECUTED
+        await self._record(state)
 
     def _tool_for_invocation(self, name: str) -> Any:
         """The tool object this particular call should use.
@@ -1295,12 +1424,18 @@ class BaseAgent:
 
     # ── Tool Execution ────────────────────────────────────────────────────────
 
-    async def _execute_tool(self, name: str, args: dict, *, tool: Any = None) -> Any:
+    async def _execute_tool(
+        self, name: str, args: dict, *, tool: Any = None, idempotency_key: str | None = None
+    ) -> Any:
         """Run one tool call.
 
         ``tool`` lets the caller pass an instance already resolved for this
         invocation (see :meth:`_tool_for_invocation`); without it the shared
         registered instance is used, which is correct for stateless tools.
+
+        A tool with ``accepts_idempotency_key = True`` also receives
+        ``idempotency_key``: the same value on every attempt of this call,
+        including after a resume, so it (or the API behind it) can drop repeats.
         """
         if tool is None:
             tool = self._tools.get(name)
@@ -1324,7 +1459,10 @@ class BaseAgent:
                 return self._tool_cache[cache_key]
 
         try:
-            result = await tool.execute(**args)
+            if idempotency_key and getattr(tool, "accepts_idempotency_key", False) is True:
+                result = await tool.execute(**args, idempotency_key=idempotency_key)
+            else:
+                result = await tool.execute(**args)
         except Exception as e:
             logger.error("Tool %s failed: %s", name, e)
             return f"Tool error ({name}): {e}"
@@ -1397,7 +1535,7 @@ class BaseAgent:
         await self._working_memory.append("user", f"Human guidance: {correction}")
 
     async def _clear_checkpoint(self, run_id: str) -> None:
-        if self._checkpoint_store:
+        if self._checkpoint_store and not (self._log is not None and self.config.keep_history):
             await self._checkpoint_store.delete(self._ckp_id)
 
 
