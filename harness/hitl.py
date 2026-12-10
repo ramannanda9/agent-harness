@@ -149,6 +149,7 @@ class ApprovalRequest:
     step: int
     timestamp: str
     resume_hint: str | None = None
+    note: str | None = None  # why this is being asked, when it isn't the usual gate
 
 
 @dataclass
@@ -178,6 +179,8 @@ def _print_banner(req: ApprovalRequest) -> None:
     # the synchronous CLI flow. Both fields remain on ``ApprovalRequest``
     # for callers that need them (tests, future async-approval systems).
     print(f"  Agent: {req.agent_id}  step={req.step}")
+    if req.note:
+        print(f"  {req.note}")
     print(_SEP)
     print(
         "  y = approve once  |  "

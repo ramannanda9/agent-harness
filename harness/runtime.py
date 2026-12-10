@@ -594,6 +594,41 @@ class AgentRuntime:
             tracer.end_run()
         return result
 
+    async def history(self, ckp_id: str) -> list[dict]:
+        """Where an agent run has been: ``{seq, at, step, phase}`` per record.
+
+        Needs a store that keeps a log (both built-in stores do). A finished
+        run's log is deleted unless its agent sets ``keep_history=True``.
+        """
+        from harness.runlog import history, supports_log
+
+        if not supports_log(self._checkpoint_store):
+            raise RuntimeError("history requires a checkpoint store that keeps a log")
+        return history(await self._checkpoint_store.records(ckp_id))
+
+    async def fork(self, ckp_id: str, seq: int | None = None) -> str:
+        """Start a new run from the state ``ckp_id`` was in at record ``seq``.
+
+        Returns the new run's ckp_id; pass it to :meth:`resume_agent` to
+        continue it. The original log is untouched. Nothing before ``seq`` runs
+        again — the record holds every response and observation up to there —
+        but a tool call that was in flight at ``seq`` is started afresh under
+        the new run, with a new idempotency key.
+        """
+        from harness.runlog import fork_run, supports_log
+
+        store = self._checkpoint_store
+        if not supports_log(store):
+            raise RuntimeError("fork requires a checkpoint store that keeps a log")
+        records = await store.records(ckp_id)
+        if not records:
+            raise KeyError(f"No history for ckp_id={ckp_id!r}")
+        new_run_id = str(uuid.uuid4())
+        # Unscoped, like resume_agent's rebuilt agent, so the fork resumes there.
+        new_key = f"{new_run_id}:{records[0]['state']['agent_id']}"
+        await fork_run(store, ckp_id, new_key, new_run_id, seq)
+        return new_key
+
     def _agent_for_state(self, state: Any) -> tuple[Any, Any]:
         """Rebuild the agent a stored :class:`RunState` belongs to.
 
