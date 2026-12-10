@@ -51,6 +51,7 @@ import os
 from collections.abc import AsyncGenerator, Callable
 from typing import Any
 
+from harness.llm.content import to_anthropic
 from harness.llm.reasoning import (
     ANTHROPIC_REASONING_EFFORTS,
     ReasoningEffort,
@@ -119,6 +120,9 @@ def _append_json_reminder(messages: list[dict]) -> list[dict]:
                 *content[:-1],
                 {**content[-1], "text": content[-1]["text"] + f"\n{_JSON_REMINDER}"},
             ]
+            return [*messages[:i], {**msg, "content": updated}, *messages[i + 1 :]]
+        if isinstance(content, list) and content:  # ends with an image: add a text block
+            updated = [*content, {"type": "text", "text": _JSON_REMINDER}]
             return [*messages[:i], {**msg, "content": updated}, *messages[i + 1 :]]
         break
     return messages
@@ -366,13 +370,7 @@ def _build_messages(messages: list[dict], *, prompt_caching: bool) -> list[dict[
             continue  # consumed by caller as the system param
         if role not in {"user", "assistant"}:
             role = "user"
-        content = msg.get("content", "")
-        built.append(
-            {
-                "role": role,
-                "content": [{"type": "text", "text": str(content)}],
-            }
-        )
+        built.append({"role": role, "content": to_anthropic(msg.get("content", ""))})
 
     if prompt_caching:
         _apply_last_user_cache_control(built)
@@ -381,13 +379,14 @@ def _build_messages(messages: list[dict], *, prompt_caching: bool) -> list[dict[
 
 
 def _apply_last_user_cache_control(messages: list[dict]) -> None:
-    """Add cache_control to the last user message's single text block."""
+    """Add cache_control to the last user message's last block (text or image), which
+    caches everything up to and including it."""
     for message in reversed(messages):
         if message.get("role") != "user":
             continue
         content = message.get("content")
-        if isinstance(content, list) and len(content) == 1 and content[0].get("type") == "text":
-            content[0]["cache_control"] = {"type": "ephemeral"}
+        if isinstance(content, list) and content:
+            content[-1]["cache_control"] = {"type": "ephemeral"}
         break
 
 

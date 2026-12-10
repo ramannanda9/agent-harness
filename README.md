@@ -1526,8 +1526,24 @@ debugging, sharing reproductions, and replaying past runs.
 
 ## Vision / multimodal agents
 
-`WorkingMemory` accepts `str | list` content so image blocks pass through to
-vision-capable LLMs without modification.
+A message's `content` is a string or a list of parts, and every LLM client (Anthropic,
+Claude Code, OpenAI, Codex) sends image parts as that provider's own image blocks:
+
+```python
+from harness.llm.content import image_part, image_url_part, text_part
+
+reply = await llm.complete(None, [{"role": "user", "content": [
+    text_part("What does this architecture diagram show?"),
+    image_part(png_bytes, "image/png"),          # or image_url_part("https://…/arch.png")
+]}])
+```
+
+`image_part` checks the type (PNG, JPEG, GIF, WebP) and size (5 MB, Anthropic's limit).
+Blocks already in a provider's shape are read too: OpenAI's `image_url` (what
+`fetch_image` returns) and Anthropic's `image` with a `source`.
+
+`WorkingMemory` accepts `str | list` content, so a tool's image reaches the model in a
+ReAct loop on any provider.
 
 ```bash
 pip install -e ".[openai,http]"

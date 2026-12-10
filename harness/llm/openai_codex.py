@@ -17,6 +17,7 @@ from typing import Any
 
 from harness.llm._streaming import aiter_sse_events, format_streaming_error, read_error_body
 from harness.llm.auth import AuthFileOAuthProvider, OAuthCredential, OpenAICodexOAuthClient
+from harness.llm.content import as_text, to_openai_responses
 from harness.llm.reasoning import (
     OPENAI_REASONING_EFFORTS,
     ReasoningEffort,
@@ -306,12 +307,7 @@ def _build_payload(
             {
                 "type": "message",
                 "role": role,
-                "content": [
-                    {
-                        "type": "input_text" if role != "assistant" else "output_text",
-                        "text": _content_to_text(message.get("content", "")),
-                    }
-                ],
+                "content": to_openai_responses(message.get("content", ""), role),
             }
         )
     payload: dict[str, Any] = {
@@ -332,9 +328,7 @@ def _build_payload(
 
 
 def _content_to_text(content: Any) -> str:
-    if isinstance(content, str):
-        return content
-    return json.dumps(content, default=str)
+    return as_text(content)
 
 
 def _extract_output_text(payload: dict[str, Any]) -> str:
