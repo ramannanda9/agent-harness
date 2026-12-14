@@ -55,7 +55,7 @@ harness/checkpoint.py       CheckpointStore + _ResumeHint + maybe_resume_key —
 harness/runlog.py           RunLog — a run as an append-only log of states: delta memory, fold, history, fork
 harness/runstate.py         RunState / OrchestratorState — the explicit, serializable position of a run: step + phase, per-action and per-task status, budget, failure reason
 harness/otel.py             OTELHook — OpenTelemetry span exporter (opt-in)
-harness/executor_bridge.py  ExecutorBridge + ExecutorTool — controlled subprocess launcher with optional Docker sandboxing
+harness/executor_bridge.py  ExecutorBridge + ExecutorTool + SandboxPolicy — controlled subprocess launcher; OS sandbox (Seatbelt, Landlock) or Docker
 harness/oauth_browser.py    Localhost OAuth callback server + open_or_print_url — shared by MCP browser-OAuth and LLM login flows
 harness/persistent.py       PersistentAgent + SQLiteSessionStore — durable chat sessions around user-built agents
 orchestrator/planner.py     Hybrid DAG orchestrator — plan, replan, synthesize
@@ -1259,20 +1259,21 @@ purpose-built for this and ingest the same JSONL shape directly.
 
 Tools that shell out (`kubectl`, `curl`, `sh -c …`) should not run inside the
 agent process. `ExecutorBridge` provides a controlled subprocess launcher with
-two backends.
+two backends, and an OS sandbox for the native one.
 
 ### What every backend enforces
 
 - **Tool allowlist** — set at startup; the LLM cannot extend it.
-- **Wall-clock timeout** per call.
-- **Output size cap** (default 1 MiB, configurable).
+- **Wall-clock timeout** per call. The native executor kills the tool's whole
+  process group, so nothing it started outlives the call.
+- **Output size cap** (default 1 MiB, configurable), applied while reading.
 
 ### `backend="none"` (default) — Rust executor
 
 Routes each call through the compiled Rust binary at `executor/`. Adds
 process-level isolation (a tool crash cannot reach the agent) and a scrubbed
-environment (only `PATH` is forwarded). Does **not** provide syscall filtering,
-filesystem namespacing, or network isolation.
+environment (only `PATH` is forwarded). Without a `sandbox` policy the tool can
+read and write anything you can and reach any host: add one (below) to confine it.
 
 ```bash
 cargo install --path executor   # installs ah-executor to ~/.cargo/bin
@@ -1288,6 +1289,52 @@ bridge = ExecutorBridge(ExecutorConfig(
 
 kubectl_tool = ExecutorTool("kubectl", "kubectl", bridge, arg_key="args")
 ```
+
+### The OS sandbox: confine a tool without Docker
+
+A `SandboxPolicy` says what each tool may touch. `ah-executor` (0.1.0+) enforces it
+with the operating system's own mechanism: no daemon, no image, milliseconds per call.
+
+```python
+from harness.executor_bridge import ExecutorBridge, ExecutorConfig, ExecutorTool, SandboxPolicy
+
+bridge = ExecutorBridge(ExecutorConfig(
+    allowed_tools=("shell",),
+    cwd="/path/to/project",
+    sandbox=SandboxPolicy(
+        write=(".",),           # the project folder (the default)
+        read=("~/.pyenv",),     # extra read+exec paths; the system's are added
+        network=False,          # the default
+        cpu_seconds=60,
+    ),
+))
+shell = ExecutorTool("shell", "shell", bridge)
+```
+
+| | macOS | Linux |
+|---|---|---|
+| Mechanism | Seatbelt (`sandbox-exec`, deny by default) | Landlock (the executor confines itself; the tool inherits it) |
+| Files | read / write per the policy | read / write per the policy |
+| Network off | all network | TCP connect and bind (Landlock ABI 4, kernel 6.7+); **not UDP** |
+| `cpu_seconds` | yes | yes |
+| `memory_mb` | not enforced: refused unless `best_effort` | yes (address space) |
+
+- **Allowed by default:** the system's programs, libraries and settings (read and
+  execute), file metadata (`stat`: names and sizes, not contents), `/dev/null`, and a
+  private `TMPDIR` (one per bridge; `tmp=False` to drop it). Nothing in your home
+  folder: add what a tool needs to `read` (a pyenv, a virtualenv, `~/.gitconfig`).
+- **Fails closed.** The bridge asks the binary what it supports at startup and
+  refuses to build if the policy can't be enforced: an executor older than 0.1.0
+  (it would ignore the policy), an OS with no sandbox, Landlock missing, or a kernel
+  too old to block the network. The executor checks again on every call. With
+  `best_effort=True` a partly enforced policy runs, and the result's `sandbox` field
+  says what applied (`"landlock(abi=4, partial)"`); one that can't be enforced at all
+  is still refused.
+- **Every result says what confined it:** `"seatbelt"`, `"landlock(abi=6)"`, `"none"`.
+- **When the tool exits,** anything it left running in the background is killed.
+- **Not covered:** Windows; seccomp syscall filtering; UDP on Linux; a process that
+  starts its own session (`setsid`) escapes the group kill, though not the sandbox.
+  For untrusted code from the internet, use the Docker backend or a VM.
 
 ### `backend="docker"` — real OS-level isolation
 

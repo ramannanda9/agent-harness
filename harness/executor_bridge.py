@@ -12,6 +12,12 @@ Two backends are supported:
     Install:  cargo install --path executor
     The binary is then on PATH as `ah-executor` and auto-discovered.
 
+  backend="none" with sandbox=SandboxPolicy(...)
+    The same binary, with the tool confined by the OS: Seatbelt on macOS, Landlock
+    on Linux (kernel 6.7+ to also block TCP), plus CPU / memory rlimits. Paths it
+    may read, paths it may write, network on or off. Fails closed: if the policy
+    can't be enforced (old binary, old kernel, unsupported OS), nothing runs.
+
   backend="docker"
     Runs each tool call inside a fresh Docker container with configurable
     memory, CPU, network, and read-only filesystem constraints. This is
@@ -22,6 +28,13 @@ Wire-up example (native — binary auto-discovered from PATH):
     bridge = ExecutorBridge(ExecutorConfig(allowed_tools=("shell", "curl")))
     tools = {"shell": ExecutorTool("shell", "shell", bridge)}
 
+Wire-up example (sandboxed: read the system, write only the project folder, no network):
+    bridge = ExecutorBridge(ExecutorConfig(
+        allowed_tools=("shell",),
+        cwd="/path/to/project",
+        sandbox=SandboxPolicy(write=(".",)),
+    ))
+
 Wire-up example (docker):
     bridge = ExecutorBridge(ExecutorConfig(
         allowed_tools=("kubectl",),
@@ -31,6 +44,7 @@ Wire-up example (docker):
     ))
     tools = {"kubectl": ExecutorTool("kubectl", "kubectl", bridge, arg_key="args")}
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -38,8 +52,12 @@ import json
 import logging
 import os
 import shutil
+import subprocess
+import sys
+import tempfile
 import time
-from dataclasses import dataclass, field
+import uuid
+from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
@@ -56,6 +74,82 @@ class ExecutorError(RuntimeError):
     """Raised when the executor itself cannot run (binary missing, decode error, etc.)."""
 
 
+# Read (and execute) access every sandboxed tool gets: the system's programs, libraries and
+# settings. Paths that don't exist on this machine are skipped.
+SYSTEM_READ_PATHS: dict[str, tuple[str, ...]] = {
+    "darwin": (
+        "/bin",
+        "/sbin",
+        "/usr",
+        "/System",
+        "/Library",
+        "/private/etc",
+        "/private/var/select",
+        "/opt/homebrew",
+    ),
+    # /run/systemd/resolve: where /etc/resolv.conf points on systemd distros (DNS).
+    "linux": ("/bin", "/sbin", "/usr", "/lib", "/lib32", "/lib64", "/etc", "/run/systemd/resolve"),
+}
+
+MIN_SANDBOX_EXECUTOR = (0, 1, 0)
+
+
+@dataclass(frozen=True)
+class SandboxPolicy:
+    """
+    What a tool run by the native executor may touch. Relative paths are resolved
+    against ``ExecutorConfig.cwd`` (or the current directory).
+
+    read:        extra paths it may read and execute (the system's are added unless
+                 ``system_paths=False``)
+    write:       paths it may read, write, create and delete in
+    network:     allow network access. On Linux, off blocks TCP connect/bind
+                 (Landlock); UDP is not covered.
+    cpu_seconds: CPU time per process (RLIMIT_CPU)
+    memory_mb:   address space per process (RLIMIT_AS); Linux only, refused on macOS
+                 unless best_effort
+    tmp:         give the tool a private writable TMPDIR (one per bridge)
+    best_effort: run with what this OS / kernel can enforce, and say what applied in the
+                 result's ``sandbox`` field. A policy nothing can enforce is refused even so.
+    """
+
+    read: tuple[str, ...] = ()
+    write: tuple[str, ...] = (".",)
+    network: bool = False
+    cpu_seconds: int | None = None
+    memory_mb: int | None = None
+    tmp: bool = True
+    system_paths: bool = True
+    best_effort: bool = False
+
+    def resolve(self, cwd: str, tmpdir: str | None) -> dict:
+        """The policy as the executor takes it: absolute, real paths."""
+
+        def absolute(paths: tuple[str, ...]) -> list[str]:
+            out = []
+            for p in paths:
+                full = os.path.realpath(os.path.join(cwd, os.path.expanduser(p)))
+                if not os.path.exists(full):
+                    raise ExecutorError(f"sandbox path does not exist: {p!r} ({full})")
+                out.append(full)
+            return out
+
+        system = SYSTEM_READ_PATHS.get(sys.platform, ()) if self.system_paths else ()
+        read = [os.path.realpath(p) for p in system if os.path.exists(p)] + absolute(self.read)
+        write = absolute(self.write)
+        if "/" in write:
+            raise ExecutorError("sandbox write access to / would confine nothing")
+        policy = {
+            k: v
+            for k, v in asdict(self).items()
+            if k in ("network", "cpu_seconds", "memory_mb", "best_effort") and v is not None
+        }
+        policy.update(read=read, write=write)
+        if tmpdir:
+            policy["tmp"] = os.path.realpath(tmpdir)
+        return policy
+
+
 @dataclass
 class ExecutorConfig:
     allowed_tools: tuple[str, ...]
@@ -68,6 +162,10 @@ class ExecutorConfig:
     # Python-side guard against the binary hanging past its own tokio timeout.
     outer_timeout_grace_seconds: float = 5.0
     extra_env: dict[str, str] = field(default_factory=dict)
+    # Working directory for tools; the agent process's when None.
+    cwd: str | None = None
+    # OS sandbox for each tool (native backend). None: no confinement beyond the above.
+    sandbox: SandboxPolicy | None = None
     # --- docker backend ---
     backend: Literal["none", "docker"] = "none"
     docker_image: str = "alpine:3.20"
@@ -93,6 +191,13 @@ class ExecutorBridge:
                     "Install it: cargo install --path executor"
                 )
         self._config = config
+        self._sandbox: dict | None = None
+        if config.sandbox is not None:
+            if config.backend != "none":
+                raise ExecutorError(
+                    "sandbox applies to the native backend (docker isolates already)"
+                )
+            self._sandbox = _prepare_sandbox(config)
 
     async def execute(
         self,
@@ -115,15 +220,17 @@ class ExecutorBridge:
 
     # ── Native (Rust executor) ────────────────────────────────────────────────
 
-    async def _execute_native(
-        self, tool: str, args: Any, timeout_ms: int | None
-    ) -> dict:
+    async def _execute_native(self, tool: str, args: Any, timeout_ms: int | None) -> dict:
         cfg = self._config
-        request = json.dumps({
-            "tool": tool,
-            "args": args,
-            "timeout_ms": timeout_ms or cfg.default_timeout_ms,
-        })
+        request = json.dumps(
+            {
+                "tool": tool,
+                "args": args,
+                "timeout_ms": timeout_ms or cfg.default_timeout_ms,
+                **({"cwd": cfg.cwd} if cfg.cwd else {}),
+                **({"sandbox": self._sandbox} if self._sandbox else {}),
+            }
+        )
 
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -141,9 +248,8 @@ class ExecutorBridge:
         )
 
         outer_timeout = (
-            (timeout_ms or cfg.default_timeout_ms) / 1000.0
-            + cfg.outer_timeout_grace_seconds
-        )
+            timeout_ms or cfg.default_timeout_ms
+        ) / 1000.0 + cfg.outer_timeout_grace_seconds
         try:
             stdout, stderr = await asyncio.wait_for(
                 proc.communicate(input=(request + "\n").encode("utf-8")),
@@ -167,25 +273,41 @@ class ExecutorBridge:
                 f"executor produced no stdout; stderr={err!r}; exit={proc.returncode}"
             )
         try:
-            return json.loads(stdout.decode("utf-8"))
+            result = json.loads(stdout.decode("utf-8"))
         except json.JSONDecodeError as e:
             raise ExecutorError(
                 f"could not decode executor response: {e}; raw={stdout[:500]!r}"
             ) from e
+        if (
+            self._sandbox
+            and result.get("exit_code") is not None
+            and result.get("sandbox", "none") == "none"
+        ):
+            # The probe at startup should make this impossible (the binary was swapped?).
+            raise ExecutorError("a sandbox was asked for but the executor ran the tool without one")
+        return result
 
     # ── Docker backend ────────────────────────────────────────────────────────
 
-    async def _execute_docker(
-        self, tool: str, args: Any, timeout_ms: int | None
-    ) -> dict:
+    async def _execute_docker(self, tool: str, args: Any, timeout_ms: int | None) -> dict:
         cfg = self._config
         timeout_sec = (timeout_ms or cfg.default_timeout_ms) / 1000.0
 
+        # Named, so a timeout can stop the container: killing the `docker run` client
+        # leaves the container running.
+        name = f"ah-exec-{uuid.uuid4().hex[:12]}"
         docker_cmd = [
-            "docker", "run", "--rm",
-            "--network", cfg.docker_network,
-            "--memory", cfg.docker_memory,
-            "--cpus", cfg.docker_cpus,
+            "docker",
+            "run",
+            "--rm",
+            "--name",
+            name,
+            "--network",
+            cfg.docker_network,
+            "--memory",
+            cfg.docker_memory,
+            "--cpus",
+            cfg.docker_cpus,
         ]
         if cfg.docker_read_only:
             docker_cmd.append("--read-only")
@@ -205,22 +327,6 @@ class ExecutorBridge:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-            outer_timeout = timeout_sec + cfg.outer_timeout_grace_seconds
-            try:
-                stdout, stderr = await asyncio.wait_for(
-                    proc.communicate(), timeout=outer_timeout
-                )
-            except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
-                return {
-                    "success": False,
-                    "stdout": "",
-                    "stderr": "",
-                    "exit_code": None,
-                    "duration_ms": int((time.monotonic() - start) * 1000),
-                    "error": f"docker execution timed out ({outer_timeout:.1f}s)",
-                }
         except Exception as e:
             return {
                 "success": False,
@@ -231,15 +337,68 @@ class ExecutorBridge:
                 "error": f"docker spawn error: {e}",
             }
 
+        outer_timeout = timeout_sec + cfg.outer_timeout_grace_seconds
+        reads = asyncio.gather(
+            _read_capped(proc.stdout, cfg.max_output_bytes),
+            _read_capped(proc.stderr, cfg.max_output_bytes),
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(reads, timeout=outer_timeout)
+            await asyncio.wait_for(proc.wait(), timeout=outer_timeout)
+        except asyncio.TimeoutError:
+            reads.cancel()
+            proc.kill()
+            await proc.wait()
+            await _docker_kill(name)
+            return {
+                "success": False,
+                "stdout": "",
+                "stderr": "",
+                "exit_code": None,
+                "duration_ms": int((time.monotonic() - start) * 1000),
+                "error": f"docker execution timed out ({outer_timeout:.1f}s)",
+            }
+
         duration_ms = int((time.monotonic() - start) * 1000)
         return {
             "success": proc.returncode == 0,
-            "stdout": _truncate(stdout.decode("utf-8", errors="replace"), cfg.max_output_bytes),
-            "stderr": _truncate(stderr.decode("utf-8", errors="replace"), cfg.max_output_bytes),
+            "stdout": stdout,
+            "stderr": stderr,
             "exit_code": proc.returncode,
             "duration_ms": duration_ms,
             "error": None,
         }
+
+
+async def _docker_kill(name: str) -> None:
+    try:
+        killer = await asyncio.create_subprocess_exec(
+            "docker",
+            "kill",
+            name,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await asyncio.wait_for(killer.wait(), timeout=10)
+    except (OSError, asyncio.TimeoutError):
+        logger.warning("could not stop timed-out container %s", name)
+
+
+async def _read_capped(stream: asyncio.StreamReader | None, max_bytes: int) -> str:
+    """Read to EOF keeping at most ``max_bytes``; the rest is drained and counted, never
+    held, so a tool printing gigabytes costs ``max_bytes`` here."""
+    if stream is None:
+        return ""
+    kept = bytearray()
+    total = 0
+    while chunk := await stream.read(65536):
+        total += len(chunk)
+        room = max_bytes - len(kept)
+        if room > 0:
+            kept += chunk[:room]
+    if total <= max_bytes:
+        return kept.decode("utf-8", errors="replace")
+    return f"{kept.decode('utf-8', errors='ignore')}…[truncated {total - max_bytes} bytes]"
 
 
 class ExecutorTool:
@@ -277,10 +436,39 @@ class ExecutorTool:
         )
 
 
-def _truncate(s: str, max_bytes: int) -> str:
-    encoded = s.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return s
-    truncated = encoded[:max_bytes].decode("utf-8", errors="ignore")
-    dropped = len(encoded) - max_bytes
-    return f"{truncated}…[truncated {dropped} bytes]"
+def _prepare_sandbox(config: ExecutorConfig) -> dict:
+    """Check the binary and this machine can enforce the policy, before any tool runs: an
+    executor older than 0.1.0 ignores the policy and would run tools unconfined."""
+    policy = config.sandbox
+    assert policy is not None
+    try:
+        probe = subprocess.run(
+            [config.binary_path, "--capabilities"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        caps = json.loads(probe.stdout)
+        version = tuple(int(x) for x in caps["version"].split("."))
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as e:
+        raise ExecutorError(
+            f"ah-executor at {config.binary_path!r} can't sandbox (needs 0.1.0+): {e}. "
+            "Reinstall: cargo install --path executor"
+        ) from e
+    if version < MIN_SANDBOX_EXECUTOR:
+        raise ExecutorError(f"ah-executor {caps['version']} can't sandbox (needs 0.1.0+)")
+    if caps.get("sandbox") in (None, "none"):
+        raise ExecutorError(f"no OS sandbox on this platform ({sys.platform})")
+    if caps["sandbox"] == "landlock":
+        abi = caps.get("landlock_abi")
+        if not abi:
+            raise ExecutorError("Landlock is not available on this kernel")
+        if abi < 4 and not policy.network and not policy.best_effort:
+            raise ExecutorError(
+                f"Landlock ABI {abi} can't block network (needs 4: kernel 6.7+); "
+                "allow network, or set best_effort"
+            )
+    cwd = config.cwd or os.getcwd()
+    tmpdir = tempfile.mkdtemp(prefix="ah-sandbox-") if policy.tmp else None
+    return policy.resolve(cwd, tmpdir)
