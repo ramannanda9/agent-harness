@@ -60,6 +60,8 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
+from harness.command_rules import CommandRules, Decision
+
 logger = logging.getLogger(__name__)
 
 EXECUTOR_BINARY = "ah-executor"
@@ -198,6 +200,11 @@ class ExecutorBridge:
                     "sandbox applies to the native backend (docker isolates already)"
                 )
             self._sandbox = _prepare_sandbox(config)
+
+    def sandbox_paths(self) -> dict[str, list[str]]:
+        """The resolved paths the sandbox lets tools read and write (empty without one)."""
+        sb = self._sandbox or {}
+        return {"read": list(sb.get("read", [])), "write": list(sb.get("write", []))}
 
     async def execute(
         self,
@@ -410,6 +417,11 @@ class ExecutorTool:
         {"args": ["get", "pods"]}; set arg_key="args" to unwrap the list.
       - For dict-arg tools (shell expects {"cmd": "..."}): leave arg_key=None
         and the kwargs dict is forwarded as-is.
+
+    With ``rules`` (harness.command_rules.CommandRules), each call is decided from its
+    words: ``deny`` is refused here, before anything runs; ``ask`` and ``allow`` are
+    returned by :meth:`decide`, which the agent's approval gate consults, so ``ask``
+    prompts a human even when the tool isn't in ``hitl_tools``.
     """
 
     def __init__(
@@ -420,18 +432,44 @@ class ExecutorTool:
         *,
         arg_key: str | None = None,
         timeout_ms: int | None = None,
+        rules: CommandRules | None = None,
     ) -> None:
         self.name = name
         self._executor_tool = executor_tool
         self._bridge = bridge
         self._arg_key = arg_key
         self._timeout_ms = timeout_ms
+        self.rules = rules
+
+    def _payload(self, kwargs: dict[str, Any]) -> Any:
+        return kwargs.get(self._arg_key, []) if self._arg_key is not None else kwargs
+
+    def decide(self, args: dict[str, Any]) -> tuple[Decision, str] | None:
+        """allow / ask / deny for this call, and why; None without rules."""
+        if self.rules is None:
+            return None
+        payload = self._payload(args)
+        if self._executor_tool == "shell":
+            cmd = payload.get("cmd", "") if isinstance(payload, dict) else str(payload)
+            return self.rules.decide_shell(str(cmd))
+        if not isinstance(payload, list) or not all(isinstance(a, str) for a in payload):
+            return "deny", "arguments must be a list of strings"
+        return self.rules.decide_argv([self._executor_tool, *payload])
 
     async def execute(self, **kwargs: Any) -> dict:
-        payload = kwargs.get(self._arg_key, []) if self._arg_key is not None else kwargs
+        decided = self.decide(kwargs)
+        if decided is not None and decided[0] == "deny":
+            return {
+                "success": False,
+                "stdout": "",
+                "stderr": "",
+                "exit_code": None,
+                "duration_ms": 0,
+                "error": f"denied by policy: {decided[1]}",
+            }
         return await self._bridge.execute(
             tool=self._executor_tool,
-            args=payload,
+            args=self._payload(kwargs),
             timeout_ms=self._timeout_ms,
         )
 

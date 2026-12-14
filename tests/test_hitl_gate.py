@@ -293,3 +293,85 @@ async def test_runtime_hands_its_approver_to_the_agent(llm, memory):
     [e async for e in runtime.run_agent_stream("gated", "do the thing")]
     assert seen == ["echo"]
     assert tool.calls == [{"message": "hello"}]
+
+
+# ── A tool that decides per call (command rules) ─────────────────────────────
+
+
+class DecidingTool(RecordingTool):
+    """Says allow / ask / deny per call, like an ExecutorTool with command rules."""
+
+    def __init__(self, decision: str) -> None:
+        super().__init__()
+        self.decision = decision
+
+    def decide(self, args: dict) -> tuple[str, str]:
+        return self.decision, f"because {self.decision}"
+
+
+@pytest.mark.parametrize("listed", [True, False])
+async def test_policy_deny_refuses_without_asking(llm, memory, listed):
+    tool = DecidingTool("deny")
+    agent = _agent(llm, memory, tool)
+    if not listed:
+        agent.config.hitl_tools = []
+    approval = AsyncMock(return_value=ApprovalResponse(approval_id="a", approved=True))
+
+    with patch("harness.hitl.request_approval", approval):
+        events = await _drain(agent)
+
+    assert approval.await_count == 0, "a denial is not a question"
+    assert tool.calls == []
+    observations = [e for e in events if e.type == EventType.OBSERVATION]
+    assert observations[0].payload["observation"] == "Denied by policy: because deny"
+
+
+async def test_policy_ask_prompts_even_when_the_tool_isnt_listed(llm, memory):
+    tool = DecidingTool("ask")
+    agent = _agent(llm, memory, tool)
+    agent.config.hitl_tools = []
+    seen = []
+
+    async def approver(req):
+        seen.append(req.note)
+        return ApprovalResponse(approval_id=req.approval_id, approved=True)
+
+    agent._approver = approver
+    await _drain(agent)
+    assert seen == ["policy asks: because ask"]
+    assert tool.calls == [{"message": "hello"}]
+
+
+async def test_policy_allow_does_not_override_hitl_tools(llm, memory):
+    """Listing a tool in hitl_tools still asks for every call: the stricter wins."""
+    tool = DecidingTool("allow")
+    approval = AsyncMock(return_value=ApprovalResponse(approval_id="a", approved=True))
+    with patch("harness.hitl.request_approval", approval):
+        await _drain(_agent(llm, memory, tool))
+    assert approval.await_count == 1
+
+
+async def test_policy_allow_runs_an_unlisted_tool_without_asking(llm, memory):
+    tool = DecidingTool("allow")
+    agent = _agent(llm, memory, tool)
+    agent.config.hitl_tools = []
+    approval = AsyncMock(return_value=ApprovalResponse(approval_id="a", approved=True))
+    with patch("harness.hitl.request_approval", approval):
+        await _drain(agent)
+    assert approval.await_count == 0
+    assert tool.calls == [{"message": "hello"}]
+
+
+async def test_a_failing_decide_asks_instead_of_letting_the_call_by(llm, memory):
+    class Broken(RecordingTool):
+        def decide(self, args):
+            raise RuntimeError("rules file vanished")
+
+    tool = Broken()
+    agent = _agent(llm, memory, tool)
+    agent.config.hitl_tools = []
+    approval = AsyncMock(return_value=ApprovalResponse(approval_id="a", approved=False))
+    with patch("harness.hitl.request_approval", approval):
+        await _drain(agent)
+    assert approval.await_count == 1
+    assert tool.calls == []

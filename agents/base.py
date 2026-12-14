@@ -913,7 +913,8 @@ class BaseAgent:
         """
         for action in state.actions:
             if action.status is ActionStatus.REJECTED:
-                action.observation = "Tool rejected by human: no reason given"
+                if action.observation is None:  # a policy denial already says why
+                    action.observation = "Tool rejected by human: no reason given"
                 action.status = ActionStatus.EXECUTED
 
         runnable = [a for a in state.actions if a.status is ActionStatus.APPROVED]
@@ -1495,10 +1496,23 @@ class BaseAgent:
         ``hitl_tools`` ran unsupervised. An approval gate must fail closed:
         with no store we still prompt, we just cannot offer crash-resume.
         """
-        if action.tool not in self.config.hitl_tools:
-            return None
+        from harness.hitl import (
+            ApprovalRequest,
+            ApprovalResponse,
+            ask_approver,
+            is_allowed,
+            request_approval,
+        )
 
-        from harness.hitl import ApprovalRequest, ask_approver, is_allowed, request_approval
+        # A tool may decide per call (ExecutorTool with command rules): deny refuses
+        # without asking anyone, ask prompts even when the tool isn't in hitl_tools.
+        decided = _tool_decision(self._tools.get(action.tool), action.args)
+        if decided is not None and decided[0] == "deny":
+            action.observation = f"Denied by policy: {decided[1]}"
+            return ApprovalResponse(approval_id=action.approval_id or "", approved=False)
+        policy_asks = decided is not None and decided[0] == "ask"
+        if action.tool not in self.config.hitl_tools and not policy_asks:
+            return None
 
         if is_allowed(action.tool, action.args):
             return None  # fast-path: human already allowed this tool/prefix
@@ -1519,6 +1533,7 @@ class BaseAgent:
             step=state.step,
             timestamp=datetime.now(timezone.utc).isoformat(),
             resume_hint=self._hitl_resume_hint if not self._checkpoint_resume_enabled else None,
+            note=f"policy asks: {decided[1]}" if policy_asks else None,
         )
         if self._approver is not None:
             return await ask_approver(self._approver, req, self._guard)
@@ -1537,6 +1552,19 @@ class BaseAgent:
     async def _clear_checkpoint(self, run_id: str) -> None:
         if self._checkpoint_store and not (self._log is not None and self.config.keep_history):
             await self._checkpoint_store.delete(self._ckp_id)
+
+
+def _tool_decision(tool: Any, args: dict) -> tuple[str, str] | None:
+    """A tool's own allow / ask / deny for this call (``tool.decide(args)``), or None for
+    tools without one. A decide that fails asks a human rather than letting the call by."""
+    decide = getattr(tool, "decide", None)
+    if not callable(decide):
+        return None
+    try:
+        return decide(args)
+    except Exception as e:  # noqa: BLE001 - any failure here must not skip the gate
+        logger.warning("tool %r failed to decide on a call: %s", getattr(tool, "name", tool), e)
+        return "ask", f"the tool's policy check failed: {e}"
 
 
 # ── LLM call shaping (module-level for testability) ──────────────────────────

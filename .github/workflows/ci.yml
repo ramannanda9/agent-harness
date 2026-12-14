@@ -64,7 +64,7 @@ jobs:
         run: pip install -e ".[dev]"
 
       - name: Executor integration tests (real ah-executor binary)
-        run: pytest -v tests/test_executor_bridge.py tests/test_executor_sandbox.py
+        run: pytest -v tests/test_executor_bridge.py tests/test_executor_sandbox.py tests/test_exec_policy.py
         env:
           # The sandbox escape tests fail instead of skipping if the sandbox is unavailable.
           AH_REQUIRE_SANDBOX: "1"

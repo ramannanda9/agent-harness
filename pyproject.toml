@@ -12,6 +12,8 @@ dependencies = [
     # completion, persistent prompt that survives streaming agent output.
     # Used by harness.steering and harness.hitl.
     "prompt_toolkit>=3.0",
+    # TOML policy files (harness.exec_policy); tomllib is in the stdlib from 3.11.
+    "tomli>=1.1; python_version < '3.11'",
 ]
 
 [project.scripts]
