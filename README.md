@@ -1317,7 +1317,8 @@ shell = ExecutorTool("shell", "shell", bridge)
 |---|---|---|
 | Mechanism | Seatbelt (`sandbox-exec`, deny by default) | Landlock (the executor confines itself; the tool inherits it) |
 | Files | read / write per the policy | read / write per the policy |
-| Network off | all network | TCP connect and bind (Landlock ABI 4, kernel 6.7+); **not UDP** |
+| Network off | all network | every internet socket (TCP, UDP, ICMP, raw): a seccomp filter, plus Landlock's TCP rules when the kernel has them |
+| Kernel | any | Landlock ABI 3 (Linux 6.2+); newer ABIs add hardening, see below |
 | `cpu_seconds` | yes | yes |
 | `memory_mb` | not enforced: refused unless `best_effort` | yes (address space) |
 
@@ -1327,14 +1328,26 @@ shell = ExecutorTool("shell", "shell", bridge)
   folder: add what a tool needs to `read` (a pyenv, a virtualenv, `~/.gitconfig`).
 - **Fails closed.** The bridge asks the binary what it supports at startup and
   refuses to build if the policy can't be enforced: an executor older than 0.1.0
-  (it would ignore the policy), an OS with no sandbox, Landlock missing, or a kernel
-  too old to block the network. The executor checks again on every call. With
-  `best_effort=True` a partly enforced policy runs, and the result's `sandbox` field
-  says what applied (`"landlock(abi=4, partial)"`); one that can't be enforced at all
-  is still refused.
-- **Every result says what confined it:** `"seatbelt"`, `"landlock(abi=6)"`, `"none"`.
+  (it would ignore the policy), an OS with no sandbox, Landlock missing or older than
+  ABI 3, or, with network off on Linux, an executor without the seccomp filter (older
+  than 0.1.1, or a CPU other than x86_64 / aarch64). The executor checks again on
+  every call. With `best_effort=True` a partly enforced policy runs, and the result's
+  `sandbox` field says what applied; one that can't be enforced at all is still refused.
+- **Negotiated with the kernel (Linux).** What the policy says is required. On top of
+  it the executor asks for every Landlock feature it knows and the kernel applies what
+  it has; nothing in a policy depends on them:
+
+  | Landlock ABI | Linux | Adds | If missing |
+  |---|---|---|---|
+  | 3 | 6.2 | the file rules | refused (unless `best_effort`) |
+  | 4 | 6.7 | TCP rules, on top of the seccomp filter | runs |
+  | 5 | 6.10 | device ioctls refused outside the write paths | runs, `no ioctl-dev` |
+  | 6 | 6.12 | no signals to, or abstract unix sockets of, processes outside | runs, `no scope` |
+
+- **Every result says what confined it:** `"seatbelt"`, `"landlock(abi=6)+seccomp"`
+  (network off), `"landlock(abi=4, no ioctl-dev, no scope)+seccomp"`, `"none"`.
 - **When the tool exits,** anything it left running in the background is killed.
-- **Not covered:** Windows; seccomp syscall filtering; UDP on Linux; a process that
+- **Not covered:** Windows; syscall filtering beyond the network filter; a process that
   starts its own session (`setsid`) escapes the group kill, though not the sandbox.
   For untrusted code from the internet, use the Docker backend or a VM.
 

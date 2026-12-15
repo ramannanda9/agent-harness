@@ -1,6 +1,6 @@
 [package]
 name = "ah-executor"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Tool executor for react-agent-harness: allowlist, timeouts, output caps, and an OS sandbox (Seatbelt, Landlock)"
 license = "MIT"
