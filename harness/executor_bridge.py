@@ -502,11 +502,20 @@ def _prepare_sandbox(config: ExecutorConfig) -> dict:
         abi = caps.get("landlock_abi")
         if not abi:
             raise ExecutorError("Landlock is not available on this kernel")
-        if abi < 4 and not policy.network and not policy.best_effort:
-            raise ExecutorError(
-                f"Landlock ABI {abi} can't block network (needs 4: kernel 6.7+); "
-                "allow network, or set best_effort"
-            )
+        if not policy.best_effort:
+            if abi < 3:
+                raise ExecutorError(
+                    f"Landlock ABI {abi} can't enforce the file rules (needs 3: kernel "
+                    "6.2+); set best_effort to run with what it has"
+                )
+            # Landlock's network rules cover TCP only; the executor's seccomp filter
+            # (0.1.1+, x86_64 / aarch64) blocks UDP and every other internet socket.
+            if not policy.network and not caps.get("seccomp"):
+                raise ExecutorError(
+                    f"ah-executor {caps['version']} can't block all network on this "
+                    "machine (needs 0.1.1+ on x86_64 or aarch64: Landlock alone leaves "
+                    "UDP open); upgrade it, allow network, or set best_effort"
+                )
     cwd = config.cwd or os.getcwd()
     tmpdir = tempfile.mkdtemp(prefix="ah-sandbox-") if policy.tmp else None
     return policy.resolve(cwd, tmpdir)

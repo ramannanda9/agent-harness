@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -108,27 +109,39 @@ def test_platform_without_a_sandbox_is_refused(tmp_path: Path):
         )
 
 
-def test_old_kernel_cannot_block_network(tmp_path: Path):
-    caps = json.dumps({"version": "0.1.0", "sandbox": "landlock", "landlock_abi": 3})
-    with pytest.raises(ExecutorError, match="can't block network"):
-        ExecutorBridge(
-            ExecutorConfig(
-                allowed_tools=("shell",),
-                binary_path=_fake(tmp_path, caps),
-                cwd=str(tmp_path),
-                sandbox=SandboxPolicy(),
-            )
+def _landlock(tmp_path: Path, abi: int, seccomp: bool | None, policy: SandboxPolicy):
+    caps = {"version": "0.1.1", "sandbox": "landlock", "landlock_abi": abi}
+    if seccomp is not None:
+        caps["seccomp"] = seccomp
+    else:
+        caps["version"] = "0.1.0"
+    return ExecutorBridge(
+        ExecutorConfig(
+            allowed_tools=("shell",),
+            binary_path=_fake(tmp_path, json.dumps(caps)),
+            cwd=str(tmp_path),
+            sandbox=policy,
         )
-    # Allowed when the policy doesn't need it, or accepts what the kernel can do.
+    )
+
+
+def test_file_rules_need_landlock_abi_3(tmp_path: Path):
+    with pytest.raises(ExecutorError, match="needs 3"):
+        _landlock(tmp_path, 2, True, SandboxPolicy())
+    _landlock(tmp_path, 2, True, SandboxPolicy(best_effort=True))
+    # ABI 3 is enough: the seccomp filter blocks network, not Landlock's TCP rules (ABI 4),
+    # and the newer extras (ioctl 5, scoping 6) are applied when present.
+    _landlock(tmp_path, 3, True, SandboxPolicy())
+
+
+@pytest.mark.parametrize("seccomp", [None, False])
+def test_network_off_needs_the_seccomp_filter(tmp_path: Path, seccomp):
+    # Landlock alone leaves UDP open: an executor without the filter (0.1.0, or an
+    # architecture it isn't built for) can't do network off.
+    with pytest.raises(ExecutorError, match="UDP open"):
+        _landlock(tmp_path, 6, seccomp, SandboxPolicy())
     for policy in (SandboxPolicy(network=True), SandboxPolicy(best_effort=True)):
-        ExecutorBridge(
-            ExecutorConfig(
-                allowed_tools=("shell",),
-                binary_path=_fake(tmp_path, caps),
-                cwd=str(tmp_path),
-                sandbox=policy,
-            )
-        )
+        _landlock(tmp_path, 6, seccomp, policy)
 
 
 def test_docker_backend_takes_no_sandbox():
@@ -200,7 +213,8 @@ def _capable() -> bool:
         )
         caps = json.loads(out.stdout)
         return caps.get("sandbox") not in (None, "none") and (
-            caps["sandbox"] != "landlock" or (caps.get("landlock_abi") or 0) >= 4
+            caps["sandbox"] != "landlock"
+            or ((caps.get("landlock_abi") or 0) >= 3 and bool(caps.get("seccomp")))
         )
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return False
@@ -334,6 +348,58 @@ async def test_network_follows_the_policy(box, network):
 
 
 @real
+@pytest.mark.parametrize("network", [False, True])
+async def test_udp_follows_the_policy(box, network):
+    # Landlock's network rules cover TCP only; on Linux the seccomp filter blocks UDP.
+    work, _ = box
+    rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    rx.bind(("127.0.0.1", 0))
+    rx.settimeout(2)
+    port = rx.getsockname()[1]
+    with rx:
+        r = await sh(
+            _bridge(work, network=network),
+            f"bash -c 'echo hi > /dev/udp/127.0.0.1/{port}'",
+        )
+        try:
+            got = rx.recv(16)
+        except TimeoutError:
+            got = b""
+    assert (got == b"hi\n") is network, r
+    assert r["success"] is network, r
+
+
+@real
+@pytest.mark.skipif(MAC, reason="Landlock negotiation is Linux")
+async def test_label_names_what_the_kernel_left_out(box):
+    work, _ = box
+    r = await sh(_bridge(work), "true")
+    abi = int(r["sandbox"].split("abi=")[1].split(",")[0].split(")")[0])
+    assert r["sandbox"].endswith("+seccomp"), r
+    assert ("no scope" in r["sandbox"]) is (abi < 6), r
+    assert ("no ioctl-dev" in r["sandbox"]) is (abi < 5), r
+    r = await sh(_bridge(work, network=True), "true")
+    assert "seccomp" not in r["sandbox"], r
+
+
+@real
+@pytest.mark.skipif(MAC, reason="Landlock scoping is Linux")
+async def test_cannot_signal_processes_outside_on_abi_6(box):
+    work, _ = box
+    r = await sh(_bridge(work), "true")
+    if "no scope" in r["sandbox"]:
+        pytest.skip(f"kernel lacks Landlock ABI 6: {r['sandbox']}")
+    victim = subprocess.Popen(["sleep", "30"])
+    try:
+        r = await sh(_bridge(work), f"kill -TERM {victim.pid}")
+        assert not r["success"], r
+        assert victim.poll() is None
+    finally:
+        victim.kill()
+        victim.wait()
+
+
+@real
 async def test_timeout_kills_everything_the_tool_started(box):
     work, _ = box
     r = await sh(_bridge(work), "(sleep 1; touch late) & sleep 30", timeout_ms=300)
@@ -390,7 +456,8 @@ async def test_timeout_kills_the_tool_without_a_sandbox(tmp_path: Path):
     bridge = ExecutorBridge(
         ExecutorConfig(allowed_tools=("shell",), binary_path=BIN, cwd=str(tmp_path))
     )
-    r = await sh(bridge, "sleep 1; touch late", timeout_ms=300)
+    # An absolute path: a pre-0.1.0 binary ignores cwd and would touch it in ours.
+    r = await sh(bridge, f"sleep 1; touch '{tmp_path}/late'", timeout_ms=300)
     if "sandbox" not in r:
         pytest.skip("pre-0.1.0 executor")
     assert "timeout" in r["error"]
