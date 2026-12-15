@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "react-agent-harness"
-version = "0.18.0"
+version = "0.19.0"
 description = "Multi-agent LLM orchestration: hybrid DAG planning, two-tier memory, streaming, cost/token budgets with per-call-site breakdown"
 requires-python = ">=3.10"
 dependencies = [
@@ -12,6 +12,8 @@ dependencies = [
     # completion, persistent prompt that survives streaming agent output.
     # Used by harness.steering and harness.hitl.
     "prompt_toolkit>=3.0",
+    # TOML policy files (harness.exec_policy); tomllib is in the stdlib from 3.11.
+    "tomli>=1.1; python_version < '3.11'",
 ]
 
 [project.scripts]

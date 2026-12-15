@@ -55,7 +55,9 @@ harness/checkpoint.py       CheckpointStore + _ResumeHint + maybe_resume_key —
 harness/runlog.py           RunLog — a run as an append-only log of states: delta memory, fold, history, fork
 harness/runstate.py         RunState / OrchestratorState — the explicit, serializable position of a run: step + phase, per-action and per-task status, budget, failure reason
 harness/otel.py             OTELHook — OpenTelemetry span exporter (opt-in)
-harness/executor_bridge.py  ExecutorBridge + ExecutorTool — controlled subprocess launcher with optional Docker sandboxing
+harness/executor_bridge.py  ExecutorBridge + ExecutorTool + SandboxPolicy — controlled subprocess launcher; OS sandbox (Seatbelt, Landlock) or Docker
+harness/command_rules.py    CommandRules — allow / ask / deny a command from its words; shell lines split per command
+harness/exec_policy.py      load_exec_policy — executor tools, sandbox and command rules from a TOML file
 harness/oauth_browser.py    Localhost OAuth callback server + open_or_print_url — shared by MCP browser-OAuth and LLM login flows
 harness/persistent.py       PersistentAgent + SQLiteSessionStore — durable chat sessions around user-built agents
 orchestrator/planner.py     Hybrid DAG orchestrator — plan, replan, synthesize
@@ -1259,20 +1261,21 @@ purpose-built for this and ingest the same JSONL shape directly.
 
 Tools that shell out (`kubectl`, `curl`, `sh -c …`) should not run inside the
 agent process. `ExecutorBridge` provides a controlled subprocess launcher with
-two backends.
+two backends, and an OS sandbox for the native one.
 
 ### What every backend enforces
 
 - **Tool allowlist** — set at startup; the LLM cannot extend it.
-- **Wall-clock timeout** per call.
-- **Output size cap** (default 1 MiB, configurable).
+- **Wall-clock timeout** per call. The native executor kills the tool's whole
+  process group, so nothing it started outlives the call.
+- **Output size cap** (default 1 MiB, configurable), applied while reading.
 
 ### `backend="none"` (default) — Rust executor
 
 Routes each call through the compiled Rust binary at `executor/`. Adds
 process-level isolation (a tool crash cannot reach the agent) and a scrubbed
-environment (only `PATH` is forwarded). Does **not** provide syscall filtering,
-filesystem namespacing, or network isolation.
+environment (only `PATH` is forwarded). Without a `sandbox` policy the tool can
+read and write anything you can and reach any host: add one (below) to confine it.
 
 ```bash
 cargo install --path executor   # installs ah-executor to ~/.cargo/bin
@@ -1288,6 +1291,52 @@ bridge = ExecutorBridge(ExecutorConfig(
 
 kubectl_tool = ExecutorTool("kubectl", "kubectl", bridge, arg_key="args")
 ```
+
+### The OS sandbox: confine a tool without Docker
+
+A `SandboxPolicy` says what each tool may touch. `ah-executor` (0.1.0+) enforces it
+with the operating system's own mechanism: no daemon, no image, milliseconds per call.
+
+```python
+from harness.executor_bridge import ExecutorBridge, ExecutorConfig, ExecutorTool, SandboxPolicy
+
+bridge = ExecutorBridge(ExecutorConfig(
+    allowed_tools=("shell",),
+    cwd="/path/to/project",
+    sandbox=SandboxPolicy(
+        write=(".",),           # the project folder (the default)
+        read=("~/.pyenv",),     # extra read+exec paths; the system's are added
+        network=False,          # the default
+        cpu_seconds=60,
+    ),
+))
+shell = ExecutorTool("shell", "shell", bridge)
+```
+
+| | macOS | Linux |
+|---|---|---|
+| Mechanism | Seatbelt (`sandbox-exec`, deny by default) | Landlock (the executor confines itself; the tool inherits it) |
+| Files | read / write per the policy | read / write per the policy |
+| Network off | all network | TCP connect and bind (Landlock ABI 4, kernel 6.7+); **not UDP** |
+| `cpu_seconds` | yes | yes |
+| `memory_mb` | not enforced: refused unless `best_effort` | yes (address space) |
+
+- **Allowed by default:** the system's programs, libraries and settings (read and
+  execute), file metadata (`stat`: names and sizes, not contents), `/dev/null`, and a
+  private `TMPDIR` (one per bridge; `tmp=False` to drop it). Nothing in your home
+  folder: add what a tool needs to `read` (a pyenv, a virtualenv, `~/.gitconfig`).
+- **Fails closed.** The bridge asks the binary what it supports at startup and
+  refuses to build if the policy can't be enforced: an executor older than 0.1.0
+  (it would ignore the policy), an OS with no sandbox, Landlock missing, or a kernel
+  too old to block the network. The executor checks again on every call. With
+  `best_effort=True` a partly enforced policy runs, and the result's `sandbox` field
+  says what applied (`"landlock(abi=4, partial)"`); one that can't be enforced at all
+  is still refused.
+- **Every result says what confined it:** `"seatbelt"`, `"landlock(abi=6)"`, `"none"`.
+- **When the tool exits,** anything it left running in the background is killed.
+- **Not covered:** Windows; seccomp syscall filtering; UDP on Linux; a process that
+  starts its own session (`setsid`) escapes the group kill, though not the sandbox.
+  For untrusted code from the internet, use the Docker backend or a VM.
 
 ### `backend="docker"` — real OS-level isolation
 
@@ -1317,6 +1366,112 @@ The `shell` tool (dict-style args) works with both backends:
 shell_tool = ExecutorTool("shell", "shell", bridge)
 # LLM calls: {"action": "shell", "args": {"cmd": "jq '.name' data.json"}}
 ```
+
+### Command rules: allow, ask or deny by what's in the command
+
+The sandbox limits what a command can *touch*; rules decide which commands run at all,
+which need a human, and which are refused. A rule is a sequence of words matched against
+the command (the first word against the program's name):
+
+```python
+from harness.command_rules import CommandRules, Rule
+
+rules = CommandRules(
+    [
+        Rule(("git", ("status", "diff", "log")), "allow"),   # a tuple: alternatives
+        Rule(("git", "push"), "deny", reason="pushes go through CI"),
+    ],
+    default="ask",   # a command no rule matches
+)
+git = ExecutorTool("git", "git", bridge, arg_key="args", rules=rules)
+shell = ExecutorTool("shell", "shell", bridge, rules=rules)
+```
+
+- **Decisions.** `deny` is refused before anything runs, with the reason as the
+  observation (`Denied by policy: pushes go through CI`). `ask` goes through the normal
+  approval gate, even for a tool not in `hitl_tools`. `allow` runs (still sandboxed).
+  Every matching rule counts and the strictest wins: deny > ask > allow. A tool listed
+  in `hitl_tools` asks on every call whatever the rules say.
+- **`allow` and `ask` match as an exact prefix**: `git status` allows `git status -s`,
+  not `git -C elsewhere status`. **`deny` matches its words in order anywhere after the
+  program**, so flags can't hide them: `("git", "push")` denies `git -C x push` (and
+  `git log --grep push`: a deny errs towards denying).
+- **Shell command lines** (`shell` tool) are split into their commands, through `&&`,
+  `||`, `;`, `|`, `&`, newlines, subshells, `if`/`while` bodies, `FOO=1` prefixes and
+  redirects; the line gets its strictest part, so `git status && git push` is denied.
+  Anything the split can't see through is at least `ask`: `$( )`, backticks,
+  here-documents, `for`/`case` blocks, a command name from a variable, and programs
+  that run other commands (`sh -c`, `env`, `sudo`, `xargs`, `timeout`, `find -exec`, ...).
+- **Any tool can decide per call** by defining `decide(args) -> (decision, reason)`; the
+  agent's approval gate consults it. A `decide` that raises asks a human.
+
+Rules are not a security boundary: programs run other programs in ways no word list sees
+(`git -c alias.x=push x`, `python -c`, a `Makefile`). Confine with the sandbox, and prefer
+an allowlist (`default = "ask"` or `"deny"`) over a list of things to deny.
+
+### Policy files
+
+The whole setup (tools, sandbox, rules) can live in a TOML file instead of code:
+
+```toml
+# agent-policy.toml
+cwd = "../myproj"               # relative to this file
+default = "ask"                 # for commands no rule matches: allow | ask | deny
+timeout_ms = 60000
+max_output_bytes = 1000000
+
+[sandbox]                       # SandboxPolicy for every tool (`sandbox = false`: none)
+write = ["."]                   # relative to cwd
+read = ["~/.gitconfig"]
+network = false
+cpu_seconds = 60
+
+[tools.git]                     # the model calls it with {"args": ["status"]}
+[tools.rg]
+[tools.pytest]
+sandbox = { memory_mb = 2048 }  # merged over [sandbox]
+[tools.fetch]
+program = "curl"                # when the tool's name isn't the program's
+sandbox = { write = [], network = true }
+[tools.shell]                   # `sh -c`: the model sends {"cmd": "..."}
+shell = true
+
+[[rule]]
+pattern = ["git", ["status", "diff", "log"]]
+decision = "allow"
+match = [["git", "status", "-s"]]   # checked when the file loads
+not_match = [["git", "push"]]
+
+[[rule]]
+pattern = ["git", "push"]
+decision = "deny"
+reason = "pushes go through CI"
+```
+
+```python
+from harness.exec_policy import load_exec_policy
+
+policy = load_exec_policy("agent-policy.toml")
+agent = BaseAgent(
+    config=AgentConfig(
+        agent_id="dev",
+        role="works in the project",
+        system_prompt="...",
+        allowed_tools=[*policy.tools],   # hitl_tools not needed: rules decide who asks
+    ),
+    tools=policy.tools,
+    ...
+)
+```
+
+- Tools with the same effective sandbox share one bridge.
+- **Mistakes are errors at load**, naming the file and key: unknown keys (`netwrok`),
+  bad decisions, missing paths, a rule whose `match` / `not_match` examples don't hold,
+  an executor that can't enforce the sandbox.
+- **The file must be out of the agent's reach.** One inside a sandbox `write` path is
+  refused: the agent could rewrite its own policy for the next run. Keep it next to the
+  project, not in it (or narrow `write`).
+
 
 ## Tests
 
