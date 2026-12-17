@@ -11,6 +11,14 @@ jobs:
     strategy:
       matrix:
         python-version: ["3.10", "3.11", "3.12"]
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 15
     steps:
       - uses: actions/checkout@v4
 
@@ -28,6 +36,8 @@ jobs:
 
       - name: Test (executor integration tests skipped without binary — see executor job)
         run: pytest -v
+        env:
+          AH_TEST_POSTGRES_DSN: postgresql://postgres:test@localhost:5432/postgres
 
   executor:
     strategy:
