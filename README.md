@@ -60,6 +60,7 @@ harness/command_rules.py    CommandRules — allow / ask / deny a command from i
 harness/exec_policy.py      load_exec_policy — executor tools, sandbox and command rules from a TOML file
 harness/oauth_browser.py    Localhost OAuth callback server + open_or_print_url — shared by MCP browser-OAuth and LLM login flows
 harness/persistent.py       PersistentAgent + SQLiteSessionStore — durable chat sessions around user-built agents
+harness/postgres.py         Postgres checkpoint + session stores — shared, kept state for runs and sessions
 orchestrator/planner.py     Hybrid DAG orchestrator — plan, replan, synthesize
 agents/base.py              Generic BaseAgent — ReAct loop, no subclassing needed
 memory/manager.py           MemoryManager — semantic KV + episodic vector
@@ -766,6 +767,22 @@ async for event in app.chat("I like the above; can you do X?", session_id="threa
     renderer.render(event)
 ```
 
+`SQLiteSessionStore` keeps sessions on one machine. To share them between
+workers or hosts, use `PostgresSessionStore` (`[postgres]` extra); it can
+share a pool with the checkpoint store:
+
+```python
+from psycopg_pool import AsyncConnectionPool
+from harness.postgres import PostgresCheckpointStore, PostgresSessionStore
+
+pool = AsyncConnectionPool("postgresql://localhost/agents", open=False)
+await pool.open()
+session_store = PostgresSessionStore(pool=pool)
+checkpoint_store = PostgresCheckpointStore(pool=pool)
+```
+
+Setup, resume and clean-up: [Shared state in Postgres](#shared-state-in-postgres).
+
 Use `app.capabilities()` to inspect the already-wired coordinator,
 sub-agents, and MCP tools. The demo exposes this with
 `--show-capabilities`.
@@ -1041,6 +1058,71 @@ Event types by path:
 `async def stream_complete(system, messages) -> AsyncGenerator[str, None]`.
 Non-streaming clients still work — they emit the full response in one
 `THOUGHT` event per step.
+
+## Shared state in Postgres
+
+By default state stays on one machine: checkpoints in files, sessions in
+SQLite. `harness/postgres.py` moves runs and chat sessions into Postgres, so a
+run can resume on another host and several workers can serve the same sessions.
+
+**1. Install** — `pip install "react-agent-harness[postgres]"` (psycopg 3 and
+psycopg-pool).
+
+**2. Point it at a database** — any Postgres (local, RDS, Neon, Supabase). Pass
+a DSN, or set `DATABASE_URL` and pass nothing. The stores create their `ah_*`
+tables on first use, so that role needs `CREATE` on its schema the first time.
+To keep them apart from your app's tables, set a schema in the DSN:
+`postgresql://user:pass@host/db?options=-csearch_path%3Dagents`.
+
+**3. Wire the stores** — one pool can serve both:
+
+```python
+from psycopg_pool import AsyncConnectionPool
+from harness.persistent import PersistentAgent
+from harness.postgres import PostgresCheckpointStore, PostgresSessionStore
+
+pool = AsyncConnectionPool("postgresql://localhost/agents", open=False)
+await pool.open()
+
+runtime = AgentRuntime(..., checkpoint_store=PostgresCheckpointStore(pool=pool))
+app = PersistentAgent(
+    coordinator=coordinator_agent,
+    session_store=PostgresSessionStore(pool=pool),
+    memory=memory_manager,
+    llm=llm,
+)
+```
+
+For runs alone, `PostgresCheckpointStore("postgresql://…")` is enough; it opens
+its own pool. Nothing else in your code changes.
+
+**4. Run it**
+
+- **Resume anywhere.** `runtime.resume_agent(ckp_id)` / `runtime.resume(key)` /
+  `--resume <key>` work from any host that reaches the database. A run another
+  worker is still driving raises `RunInUse`: a lease row, renewed while the run
+  is live, lapses `lease_seconds` (default 30) after its owner dies.
+- **History and fork** work as with the other log stores (see
+  [The step log](#the-step-log)).
+- **Clean up.** Finished runs delete their log (unless `keep_history=True`).
+  Nothing expires on its own; run `await store.purge(days=7)` on a schedule to
+  drop runs that were abandoned.
+- **Shut down.** `await pool.close()` for a pool you made; `await store.close()`
+  for one the store opened.
+- **Sessions under load.** Each call is one transaction and counters change in
+  SQL, so two workers on the same session never lose each other's turns.
+
+**Upgrades.** The schema version is recorded in `ah_schema`; a harness older
+than the database refuses to start rather than write to tables it doesn't know.
+
+**Shared, not multi-tenant.** Everyone on a database sees the same sessions
+and runs: ids are global and `list_sessions()` returns them all. To keep
+tenants apart, give each its own schema (a pool per tenant, with
+`?options=-csearch_path%3Dtenant_42`) or its own database.
+
+**What stays on one machine.** Background sub-agent tasks (`/tasks`) are still
+held in the process that started them, and memory (semantic, episodic) uses its
+own stores: `RedisSemanticStore` is the shared option there.
 
 ## Console rendering
 
@@ -1492,6 +1574,13 @@ agent = BaseAgent(
 pytest
 ```
 
+The Postgres store tests run only against a database you point them at:
+
+```bash
+docker run -d --rm -e POSTGRES_PASSWORD=test -p 55432:5432 postgres:16-alpine
+AH_TEST_POSTGRES_DSN=postgresql://postgres:test@localhost:55432/postgres pytest tests/test_postgres_stores.py
+```
+
 ## MCP Tools
 
 Connect any [MCP](https://modelcontextprotocol.io)-compatible server and its
@@ -1824,6 +1913,18 @@ client = aioredis.from_url("redis://localhost:6379", decode_responses=True)
 runtime = AgentRuntime(..., checkpoint_store=RedisCheckpointStore(client))
 ```
 
+For storage that is shared and kept (`pip install react-agent-harness[postgres]`):
+
+```python
+from harness.postgres import PostgresCheckpointStore
+
+runtime = AgentRuntime(..., checkpoint_store=PostgresCheckpointStore("postgresql://localhost/agents"))
+```
+
+Redis entries expire after 24h; Postgres keeps a run until the agent finishes
+it or `await store.purge(days=7)` clears it, so a long run can resume on
+another host days later. See [Shared state in Postgres](#shared-state-in-postgres).
+
 When the agent calls `write_file` or `delete_file` a prompt appears:
 
 ```
@@ -1926,7 +2027,7 @@ guard that just tripped would fail again at the same point, so the raised
 
 ### The step log
 
-With `FileCheckpointStore` or `RedisCheckpointStore`, an agent run is an
+With `FileCheckpointStore`, `RedisCheckpointStore` or `PostgresCheckpointStore`, an agent run is an
 append-only log (`harness/runlog.py`), one record per phase transition and one
 per tool result as it lands. Each record holds the `RunState` and the working
 memory added since the record before (in full after summarization, and every
@@ -1938,7 +2039,8 @@ memory added since the record before (in full after summarization, and every
   partial last line is dropped on load. Orchestrator snapshots are written to a
   temporary file and renamed into place.
 - **One owner per run.** Driving a run takes a lease: an `flock` the OS releases
-  when the process dies, or a Redis `SET NX PX` renewed while the run is live.
+  when the process dies, or a Redis `SET NX PX` or a Postgres row with an
+  expiry, renewed while the run is live.
   A second resume of a run that is still going raises `RunInUse`.
 - **History and fork.** Set `keep_history=True` on the agent to keep a finished
   run's log. `await runtime.history(ckp_id)` lists `{seq, at, step, phase}`;
@@ -1981,7 +2083,7 @@ effect exactly once.
 > run actually was; `runtime.resume()` raises `LegacyCheckpointError` rather
 > than guessing. Checkpoints are short-lived by design —
 > `FileCheckpointStore.purge_old` defaults to 7 days, `RedisCheckpointStore`
-> expires after 24h.
+> expires after 24h, and `PostgresCheckpointStore.purge` defaults to 7 days.
 
 **What the banner prints:**
 
