@@ -10,11 +10,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import inspect
 import logging
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -467,17 +466,8 @@ class AgentRuntime:
         # long; a number caps it; 0 never holds (a CLI that should exit).
         hold_parked_seconds: float | None = None,
         # Which runs are this runtime's, on a store others share: it parks,
-        # lists, signals and takes over only its queue's runs.
+        # lists, signals and wakes only its queue's runs.
         queue: str = "default",
-        # Take over this queue's timed runs whose holder is gone (a crash, a
-        # deploy), once they're adopt_after_seconds past due: a check every
-        # watch_interval seconds, started on first use or by start().
-        watch_parked: bool = True,
-        watch_interval: float = 15.0,
-        adopt_after_seconds: float = 30.0,
-        # Where a run taken over delivers its result: ``(ckp_id, result)``,
-        # since nobody is streaming it. May be async.
-        on_done: Callable[[str, dict[str, Any]], Any] | None = None,
     ) -> None:
         self._agent_registry = agent_registry
         self._tool_registry = tool_registry
@@ -515,14 +505,9 @@ class AgentRuntime:
         self._checkpoint_store = checkpoint_store
         # Agent runs this runtime is driving right now, by ckp_id (drain / running).
         self._active: dict[str, Any] = {}
-        self._draining = False  # set by drain(): no more holding or taking over
+        self._draining = False  # set by drain(): no more holding
         self._hold_parked_seconds = hold_parked_seconds
         self._queue = queue
-        self._watch_parked = watch_parked
-        self._watch_interval = watch_interval
-        self._adopt_after_seconds = adopt_after_seconds
-        self._on_done = on_done
-        self._watcher: asyncio.Task[None] | None = None
         # Runs held in place by the call that started them: key -> a future
         # resolved with (wake, decisions) by a signal or answer in this process.
         self._held: dict[str, asyncio.Future[Any]] = {}
@@ -675,7 +660,6 @@ class AgentRuntime:
 
         if self._checkpoint_store is None:
             raise RuntimeError("resuming needs a checkpoint_store")
-        self._start_watch()  # first use (answer, resume)
         checkpoint = await self._checkpoint_store.read(key)
         if checkpoint is None:
             raise KeyError(f"No checkpoint found for key={key!r}")
@@ -709,13 +693,12 @@ class AgentRuntime:
         A run that parks with a wake time within ``hold_parked_seconds`` is
         waited on here and resumed, so the caller's stream goes on to the
         result. The run is parked (lease released, indexed) meanwhile, so if
-        this process stops, another resumes it. A signal or answer in this
-        process reaches it here. A run that isn't held is left to the waker.
+        this process stops, the next call that resumes it carries on from the
+        log. A signal or answer in this process reaches it here.
         """
         from harness.events import EventType
         from harness.runlog import RunInUse
 
-        self._start_watch()  # first use: take over left-behind runs from now on
         resumed_here = False
         while True:
             parked: dict[str, Any] | None = None
@@ -813,7 +796,7 @@ class AgentRuntime:
         the ckp_ids that were running; raises ``TimeoutError`` if they haven't
         all stopped within ``timeout`` seconds.
         """
-        self._draining = True  # the watcher stops at its next look
+        self._draining = True
         for future in self._held.values():  # held calls return "parked" now
             if not future.done():
                 future.set_result(None)
@@ -835,7 +818,6 @@ class AgentRuntime:
                 "this needs a checkpoint store that can park runs "
                 "(FileCheckpointStore or PostgresCheckpointStore)"
             )
-        self._start_watch()  # first use (signal, parked, pause, wake_due)
         return self._checkpoint_store
 
     async def pause(self, ckp_id: str) -> None:
@@ -903,7 +885,8 @@ class AgentRuntime:
     async def wake_due(self, now: float | None = None) -> dict[str, dict]:
         """Resume every run in this queue whose wait has come due, now.
 
-        For cron, where no process stays up to hold runs or watch for them.
+        For cron or a boot loop: runs whose holder stopped stay parked until
+        something resumes them.
         A run some call is holding in this process is left to it.
         """
         now = time.time() if now is None else now
@@ -915,76 +898,6 @@ class AgentRuntime:
             and e["key"] not in self._held
         ]
         return await self._wake_each(due, {"at": now})
-
-    async def start(self) -> None:
-        """Start watching for left-behind runs now, rather than on first use.
-
-        For a worker that should pick up runs a stopped worker left before it
-        serves anything itself.
-        """
-        self._start_watch()
-
-    async def aclose(self) -> None:
-        """Stop the watcher (parked runs stay parked, for the next worker)."""
-        watcher, self._watcher = self._watcher, None
-        if watcher is not None:
-            watcher.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await watcher
-
-    def _start_watch(self) -> None:
-        from harness.parking import supports_parking
-
-        if (
-            self._watcher is None
-            and self._watch_parked
-            and not self._draining
-            and supports_parking(self._checkpoint_store)
-        ):
-            self._watcher = asyncio.get_running_loop().create_task(self._watch())
-
-    async def _watch(self) -> None:
-        """Take over this queue's timed runs that nobody is holding any more.
-
-        A live holder resumes its run when it's due, which unparks it; a run
-        still parked ``adopt_after_seconds`` past due lost its holder (a crash,
-        a deploy, a CLI that exited), so this worker resumes it. Each as its
-        own task; the lease and the stale-state check keep two workers from
-        both running one. Results go to ``on_done``.
-        """
-        waking: dict[str, asyncio.Task[None]] = {}
-
-        async def take_over(entry: dict[str, Any]) -> None:
-            key = entry["key"]
-            try:
-                for done_key, result in (await self._wake_each([entry], None)).items():
-                    if self._on_done is not None:
-                        delivered = self._on_done(done_key, result)
-                        if inspect.isawaitable(delivered):
-                            await delivered
-            except Exception:  # noqa: BLE001 - one run's failure must not stop the watch
-                logger.exception("taking over parked run %s failed", key)
-            finally:
-                waking.pop(key, None)
-
-        while not self._draining:
-            now = time.time()
-            try:
-                entries = await self._parking_store().parked(queue=self._queue)
-            except Exception:  # noqa: BLE001 - a store hiccup: try again next tick
-                logger.exception("listing parked runs failed")
-                entries = []
-            next_look = self._watch_interval
-            for entry in entries:
-                until, key = entry.get("until"), entry["key"]
-                if not isinstance(until, int | float):
-                    continue  # an event or approval: whoever sends it resumes it
-                adopt_at = until + self._adopt_after_seconds
-                if adopt_at > now:
-                    next_look = min(next_look, adopt_at - now)
-                elif key not in waking and key not in self._active and key not in self._held:
-                    waking[key] = asyncio.create_task(take_over(entry))
-            await asyncio.sleep(max(next_look, 0.01))
 
     async def _wake_each(self, entries: list[dict], wake: dict | None) -> dict[str, dict]:
         from harness.parking import PipelineChanged

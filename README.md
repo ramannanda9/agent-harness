@@ -1160,15 +1160,12 @@ parent's, so it can park and resume.
   Whoever sends it resumes the run, from any process: `signal(event, payload)`
   from a webhook, `answer(...)` from your approval UI. In the process holding
   the run, they reach the held call instead.
-- **A run whose holder is gone is taken over.** Each runtime watches its
-  queue in the store, starting on first use (or `await runtime.start()`). A
-  timed run still parked `adopt_after_seconds` (30) past its time lost its
-  holder (a crash, a deploy, a CLI that exited), so a live worker resumes it
-  and hands the result to `AgentRuntime(on_done=lambda ckp_id, result: ...)`,
-  since nobody is streaming it. No cron, no separate waker service.
-  `watch_parked=False` turns this off; `await runtime.aclose()` stops it.
-- **Explicit resume** is there when you want it: `resume_stream(key)` /
-  `--resume <key>` carries on a parked or crashed run and streams it.
+- **A run whose holder stopped stays parked** (a crash, a deploy, a CLI that
+  exited): nothing runs in the background to pick it up. Your app resumes it
+  with `resume_stream(key)` / `--resume <key>`, which carries on a parked or
+  crashed run from its log, when the user comes back or a job is retried.
+  To pick them all up, loop over `await runtime.parked()` at boot, or call
+  `wake_due()` from cron (below).
 - **Two resumers, one run.** The lease lets one drive it; the other gets
   `RunInUse`, and a resumer that read the run before the first finished it
   steps back rather than repeat it.
@@ -1180,7 +1177,7 @@ parent's, so it can park and resume.
 things when it parks:
 
 - **Its queue**, `AgentRuntime(queue="billing")` (default `"default"`). A
-  runtime lists, signals, wakes and takes over only its own queue's runs.
+  runtime lists, signals and wakes only its own queue's runs.
 - **Its pipeline**: a fingerprint of the agent's id, prompt and tools (a
   plan's: all its agents'). The runtime rebuilds the run from its own code on
   resume, as a Temporal worker does, so if that code changed (a deploy that
@@ -1210,9 +1207,9 @@ Anything else the agent calls can park the run too, by raising
 `ParkRun(until=..., event=..., reason=...)`: for example, a model client that
 stops at a spend cap or outside business hours.
 
-**Without a process that stays up** (serverless, scheduled jobs), call
-`await runtime.wake_due()` from cron: it resumes every run in the queue whose
-time has come. It's safe on several workers: a run's lease lets only one
+**Runs nobody is holding** (serverless, scheduled jobs, a holder that
+stopped): call `await runtime.wake_due()` from cron or at boot. It resumes
+every run in the queue whose time has come. It's safe on several workers: a run's lease lets only one
 resume it.
 
 **Drain on shutdown.** `runtime.running()` lists the agent runs this runtime is

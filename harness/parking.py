@@ -45,10 +45,10 @@ error, as before.
 
 **Who resumes it.** A timed park is held in place: the call that started the
 run waits and continues. An event or approval ends the stream; whoever sends it
-(``signal``, ``answer``) resumes the run. A timed run whose holder is gone is
-taken over by a worker watching its queue (``AgentRuntime(queue=)``), and a run
-records its pipeline so a changed one isn't resumed by mistake
-(``PipelineChanged``). ``wake_due`` serves cron where no process stays up.
+(``signal``, ``answer``) resumes the run. A run whose holder stopped stays
+parked until the app resumes it (``resume_stream``, or ``wake_due`` from cron
+or at boot). Each run records its queue (``AgentRuntime(queue=)``) and its
+pipeline, so a changed one isn't resumed by mistake (``PipelineChanged``).
 """
 
 from __future__ import annotations

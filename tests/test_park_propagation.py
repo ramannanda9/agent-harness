@@ -187,7 +187,6 @@ def runtime(store, llm, *tools, approver=None) -> AgentRuntime:
         checkpoint_store=store(),
         approver=approver,
         hold_parked_seconds=0,
-        watch_parked=False,
         queue=QUEUE,
     )
 
@@ -374,7 +373,7 @@ def plan_runtime(store, llm, agents: dict[str, list], **runtime_args) -> AgentRu
         )
         for tool in agent_tools:
             tools.register(tool)
-    args = {"hold_parked_seconds": 0, "watch_parked": False, "queue": QUEUE} | runtime_args
+    args = {"hold_parked_seconds": 0, "queue": QUEUE} | runtime_args
     return AgentRuntime(
         agent_registry=registry,
         tool_registry=tools,
