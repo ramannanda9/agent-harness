@@ -104,9 +104,9 @@ class Api:
         return f"{self.name} answered {q}"
 
 
-def runtime(tmp_path, llm, *tools, hold=0.0, **config) -> AgentRuntime:
-    """Holding off unless a test is about it: these test parking."""
-    runtime_args = {"hold_parked_seconds": hold}
+def runtime(tmp_path, llm, *tools, hold=0.0, watch=None, **config) -> AgentRuntime:
+    """Holding and watching off unless a test is about them: these test parking."""
+    runtime_args = {"hold_parked_seconds": hold, "watch_parked": False} | (watch or {})
     agents = AgentRegistry().register(
         AgentConfig(
             agent_id="a",
@@ -280,49 +280,99 @@ async def test_turned_off_the_model_sees_the_tool_rate_limit(tmp_path):
 # ── Waking on its own ────────────────────────────────────────────────────────
 
 
-async def test_the_waker_resumes_runs_as_they_come_due(tmp_path):
-    api = Api(error=RateLimitError({"retry-after": "0.05"}))
-    rt = runtime(tmp_path, Limited(call("api"), refusals=0), api)
-    parked = await rt.run_agent("a", "hello")
-    waker = asyncio.create_task(rt.run_waker(interval=0.02))
-    try:
-        for _ in range(200):
-            if api.calls == 2 and not rt.running():
-                break
-            await asyncio.sleep(0.01)
-        assert api.calls == 2
-        assert await rt.parked() == []
-        with pytest.raises(KeyError):
-            await rt.resume_agent(parked["ckp_id"])  # finished: nothing left to resume
-    finally:
-        waker.cancel()
+async def eventually(condition, tries: int = 300) -> None:
+    for _ in range(tries):
+        if condition():
+            return
+        await asyncio.sleep(0.01)
 
 
-async def test_the_waker_delivers_each_resumed_runs_result(tmp_path):
+def watching(**extra) -> dict:
+    return {"watch_parked": True, "watch_interval": 0.02, "adopt_after_seconds": 0.05} | extra
+
+
+async def test_a_worker_takes_over_a_run_its_holder_left(tmp_path):
+    """Worker A parks a run and goes away; worker B, watching, finishes it."""
     api = Api(error=RateLimitError({"retry-after": "0.05"}))
-    rt = runtime(tmp_path, Limited(call("api"), refusals=0), api)
-    parked = await rt.run_agent("a", "hello")
+    llm = Limited(call("api"), refusals=0)
+    parked = await runtime(tmp_path, llm, api).run_agent("a", "hello")  # A: never holds
     delivered: dict = {}
-
-    async def on_done(ckp_id, result):
-        delivered[ckp_id] = result
-
-    waker = asyncio.create_task(rt.run_waker(interval=0.02, on_done=on_done))
+    b = runtime(tmp_path, llm, api, watch=watching(on_done=delivered.__setitem__))
+    await b.start()
     try:
-        for _ in range(200):
-            if delivered:
-                break
-            await asyncio.sleep(0.01)
+        await eventually(lambda: delivered)
         assert delivered[parked["ckp_id"]]["answer"] == "ok: api answered x"
+        assert api.calls == 2 and await b.parked() == []
     finally:
-        waker.cancel()
+        await b.aclose()
 
 
-async def test_drain_stops_the_waker(tmp_path):
-    rt = runtime(tmp_path, Limited(call("api"), refusals=0), Api(refusals=0))
-    waker = asyncio.create_task(rt.run_waker(interval=0.01))
+async def test_a_held_run_isnt_taken_over_by_another_worker(tmp_path):
+    """The holder resumes at its time; others wait adopt_after_seconds past it."""
+    api = Api(error=RateLimitError({"retry-after": "0.2"}))
+    llm = Limited(call("api"), refusals=0)
+    taken: dict = {}
+    b = runtime(
+        tmp_path, llm, api, watch=watching(adopt_after_seconds=5, on_done=taken.__setitem__)
+    )
+    await b.start()
+    try:
+        done = await runtime(tmp_path, llm, api, hold=None).run_agent("a", "hello")  # A holds
+        assert done["answer"] == "ok: api answered x" and api.calls == 2
+        await asyncio.sleep(0.1)
+        assert taken == {}
+    finally:
+        await b.aclose()
+
+
+async def test_a_run_isnt_taken_over_until_well_past_due(tmp_path):
+    """Its holder may be alive and about to resume it: wait adopt_after_seconds."""
+    api = Api(error=RateLimitError({"retry-after": "0.02"}))
+    llm = Limited(call("api"), refusals=0)
+    await runtime(tmp_path, llm, api).run_agent("a", "hello")
+    b = runtime(tmp_path, llm, api, watch=watching(watch_interval=0.01, adopt_after_seconds=5))
+    await b.start()
+    try:
+        await asyncio.sleep(0.3)
+        assert api.calls == 1 and len(await b.parked()) == 1
+    finally:
+        await b.aclose()
+
+
+async def test_the_watcher_starts_on_first_use(tmp_path):
+    api = Api(error=RateLimitError({"retry-after": "0.05"}))
+    llm = Limited(call("api"), refusals=0)
+    parked = await runtime(tmp_path, llm, api).run_agent("a", "hello")
+    delivered: dict = {}
+    b = runtime(tmp_path, llm, api, watch=watching(on_done=delivered.__setitem__))
+    await b.signal("nothing-waits-for-this")  # any use
+    try:
+        await eventually(lambda: delivered)
+        assert parked["ckp_id"] in delivered
+    finally:
+        await b.aclose()
+
+
+async def test_a_worker_leaves_another_queues_runs_alone(tmp_path):
+    api = Api(error=RateLimitError({"retry-after": "0.01"}))
+    llm = Limited(call("api"), refusals=0)
+    await runtime(tmp_path, llm, api, watch={"queue": "billing"}).run_agent("a", "hello")
+    other = runtime(tmp_path, llm, api, watch=watching(queue="search"))
+    await other.start()
+    try:
+        await asyncio.sleep(0.2)
+        assert api.calls == 1 and await other.parked() == []
+        assert len(await runtime(tmp_path, llm, api, watch={"queue": "billing"}).parked()) == 1
+    finally:
+        await other.aclose()
+
+
+async def test_drain_stops_the_watcher(tmp_path):
+    rt = runtime(tmp_path, Limited(call("api"), refusals=0), Api(refusals=0), watch=watching())
+    await rt.start()
+    watcher = rt._watcher
     await rt.drain(timeout=1)
-    await asyncio.wait_for(waker, 1)
+    await asyncio.wait_for(watcher, 1)
 
 
 # ── Recognising a rate limit ─────────────────────────────────────────────────

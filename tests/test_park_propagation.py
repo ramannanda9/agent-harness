@@ -54,6 +54,17 @@ async def store(request, tmp_path):
         await s.close()
 
 
+# Each test parks in its own queue: the Postgres database is shared between
+# runs, and a queue is exactly what keeps one app's runs from another's.
+QUEUE = "default"
+
+
+@pytest.fixture(autouse=True)
+def _own_queue(request):
+    global QUEUE
+    QUEUE = request.node.name
+
+
 def react(*steps: dict):
     """Each step's action in turn, then finish with the last observation."""
 
@@ -176,6 +187,8 @@ def runtime(store, llm, *tools, approver=None) -> AgentRuntime:
         checkpoint_store=store(),
         approver=approver,
         hold_parked_seconds=0,
+        watch_parked=False,
+        queue=QUEUE,
     )
 
 
@@ -361,7 +374,7 @@ def plan_runtime(store, llm, agents: dict[str, list], **runtime_args) -> AgentRu
         )
         for tool in agent_tools:
             tools.register(tool)
-    args = {"hold_parked_seconds": 0} | runtime_args
+    args = {"hold_parked_seconds": 0, "watch_parked": False, "queue": QUEUE} | runtime_args
     return AgentRuntime(
         agent_registry=registry,
         tool_registry=tools,
@@ -628,3 +641,71 @@ async def test_an_explicit_resume_that_loses_the_race_says_so(store):
     async with rt._checkpoint_store.lease(parked["ckp_id"]):  # another worker drives it
         with pytest.raises(RunInUse):
             await single(store, llm, WaitTool()).resume_agent(parked["ckp_id"])
+
+
+# ── Which pipeline a parked run belongs to ───────────────────────────────────
+
+
+async def test_a_run_parked_under_another_pipeline_isnt_resumed_unless_allowed(store):
+    from harness.parking import PipelineChanged
+
+    llm = ScriptedLLM({"boss react.": react(call("wait", event="e"), call("charge", amount=1))})
+    charge = Charge()
+    parked = await single(store, llm, WaitTool(), charge).run_agent("boss", "pay")
+    key = parked["ckp_id"]
+    assert parked["parked"]["pipeline"]
+
+    changed = single(store, llm, WaitTool(), charge, Api())  # a new tool since
+    with pytest.raises(PipelineChanged):
+        await changed.resume_agent(key, wake={"event": "e"})
+    assert charge.charges == []
+    done = await changed.resume_agent(key, wake={"event": "e"}, allow_changed=True)
+    assert done["answer"] == "charged 1"
+
+
+async def test_the_same_pipeline_resumes_as_before(store):
+    llm = ScriptedLLM({"boss react.": react(call("wait", event="e"), call("charge", amount=1))})
+    parked = await single(store, llm, WaitTool(), Charge()).run_agent("boss", "pay")
+    later = single(store, llm, WaitTool(), Charge())  # a new process, same code
+    assert (await later.resume_agent(parked["ckp_id"], wake={"event": "e"}))["answer"]
+
+
+async def test_a_plan_parked_with_other_agents_isnt_resumed(store):
+    from harness.parking import PipelineChanged
+    from orchestrator.planner import Plan, Task
+
+    llm = ScriptedLLM(
+        {"waiter react.": react(call("wait", event="e")), "synthesis agent": synthesize}
+    )
+    plan = Plan([Task("t1", "waiter", "wait")])
+    parked = await plan_runtime(store, llm, {"waiter": [WaitTool()]}).run_with_plan(plan, "go")
+    grown = plan_runtime(store, llm, {"waiter": [WaitTool()], "newcomer": []})
+    with pytest.raises(PipelineChanged):
+        await grown.resume(parked["ckp_id"])
+
+
+async def test_each_queue_sees_and_signals_only_its_own_runs(store):
+    llm = ScriptedLLM({"boss react.": react(call("wait", event="ping"), call("charge", amount=2))})
+    charge = Charge()
+    billing = single(store, llm, WaitTool(), charge, queue="billing")
+    parked = await billing.run_agent("boss", "pay")
+
+    search = single(store, llm, WaitTool(), charge, queue="search")
+    assert parked["ckp_id"] not in {e["key"] for e in await search.parked()}
+    assert await search.signal("ping") == {} and charge.charges == []
+
+    assert parked["ckp_id"] in {e["key"] for e in await billing.parked()}
+    woke = await billing.signal("ping")
+    assert woke[parked["ckp_id"]]["answer"] == "charged 2"
+
+
+async def test_one_run_under_a_changed_pipeline_doesnt_stop_a_signal_waking_the_rest(store):
+    llm = ScriptedLLM({"boss react.": react(call("wait", event="go"), call("charge", amount=1))})
+    old = await single(store, llm, WaitTool(), Charge(), queue="mixed").run_agent("boss", "a")
+    charge = Charge()
+    rt = single(store, llm, WaitTool(), charge, Api(), queue="mixed")  # the deploy added a tool
+    new = await rt.run_agent("boss", "b")
+    woke = await rt.signal("go")
+    assert new["ckp_id"] in woke and old["ckp_id"] not in woke
+    assert old["ckp_id"] in {e["key"] for e in await rt.parked()}
+    await rt.resume_agent(old["ckp_id"], wake={"event": "go"}, allow_changed=True)  # tidy up

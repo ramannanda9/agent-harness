@@ -670,10 +670,11 @@ class PersistentAgentConfig:
     # /tasks approve|deny), when its sub-agent keeps a run log. "inherit": the
     # sub-agent's own approver, or the terminal prompt.
     background_approvals: str = "chat"
-    # Background tasks that park with a wake time this close are held in this
-    # process and resume by themselves; a longer wait resumes at the start of
-    # the session's next chat turn, or on signal / answer / wake_background_tasks.
-    background_hold_seconds: float = 300.0
+    # Background tasks that park with a wake time are held in this process and
+    # resume by themselves (None: however long; a number caps it; 0 never).
+    # One not held, or left by a stopped process, resumes at the session's next
+    # chat turn, or on signal / answer / wake_background_tasks.
+    background_hold_seconds: float | None = None
     durable_signal_terms: tuple[str, ...] = (
         "remember",
         "don't forget",

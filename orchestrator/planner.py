@@ -225,6 +225,7 @@ class Orchestrator:
         self._decisions: dict[str, Any] = {}
         self._wake: dict[str, Any] | None = None
         self._parked: dict[str, Any] | None = None
+        self._park_tags: dict[str, Any] = {}  # set by AgentRuntime: queue, pipeline
 
     # ── Parking ────────────────────────────────────────────────────────────────
 
@@ -273,6 +274,7 @@ class Orchestrator:
             )
         else:
             self._parked = {"reason": "paused"}
+        self._parked = {**self._parked, **self._park_tags}  # queue, pipeline
         await self._write_orch_checkpoint(goal, plan, tasks, replan_count, aborted)
         store = self._checkpoint_store
         if store is not None and supports_parking(store):

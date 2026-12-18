@@ -162,15 +162,18 @@ class FileCheckpointStore:
         self._parked_path(run_id).unlink(missing_ok=True)
         self._pause_path(run_id).unlink(missing_ok=True)
 
-    async def parked(self, *, due_by: float | None = None, event: str | None = None) -> list[dict]:
-        """Parked runs, oldest first: all, or those due by a time or waiting for an event."""
+    async def parked(
+        self, *, due_by: float | None = None, event: str | None = None, queue: str | None = None
+    ) -> list[dict]:
+        """Parked runs, oldest first: all, or those due by a time or waiting for an
+        event; only one queue's (``AgentRuntime(queue=)``) when given."""
         out = []
         for path in self._dir.glob("*.parked"):
             try:
                 entry = json.loads(path.read_text())
             except (OSError, json.JSONDecodeError):
                 continue  # unparked or being replaced as we read
-            if _matches(entry, due_by, event):
+            if (queue is None or entry_queue(entry) == queue) and _matches(entry, due_by, event):
                 out.append(entry)
         return sorted(out, key=lambda e: e.get("at", 0))
 
@@ -223,6 +226,11 @@ class FileCheckpointStore:
                     p.unlink()
                     removed += 1
         return removed
+
+
+def entry_queue(entry: dict[str, Any]) -> str:
+    """The queue a parked entry belongs to (entries from before queues: default)."""
+    return str(entry.get("queue") or "default")
 
 
 def _matches(entry: dict, due_by: float | None, event: str | None) -> bool:

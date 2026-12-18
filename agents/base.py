@@ -295,6 +295,9 @@ class BaseAgent:
         self._parent: Any = None
         # What woke the root, handed down to the children this run resumes.
         self._down_wake: dict[str, Any] | None = None
+        # Set by AgentRuntime: its queue and this agent's pipeline fingerprint,
+        # stamped on a root's parked state (harness/parking.py).
+        self._park_tags: dict[str, Any] = {}
         self._pause_requested: bool = False
         # Approval decisions brought back to a run parked on a deferred
         # approval: approval_id -> ApprovalResponse, used instead of asking.
@@ -753,6 +756,9 @@ class BaseAgent:
         stream ends with this event. Resuming is the ordinary resume.
         """
         self._pause_requested = False
+        if self._parent is None and state.parked is not None:
+            # The runtime's queue and pipeline fingerprint, for whoever resumes it.
+            state.parked = {**state.parked, **self._park_tags}
         await self._persist(state)
         store = self._checkpoint_store
         # Only the root is indexed: a child is found, and woken, through it.

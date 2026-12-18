@@ -1145,25 +1145,51 @@ below it, and with every approval below it. `wake_due`, `signal`, `answer` and
 come parks again at once. A sub-agent with no checkpoint store uses its
 parent's, so it can park and resume.
 
-**Who resumes a parked run: the next caller.** Nothing runs in the background.
+**Who resumes a parked run.** You write one call, `run_stream` (or
+`run_agent`), and it carries on to the answer through timed waits:
 
-- **Short waits are held in place.** A park with a wake time within
-  `AgentRuntime(hold_parked_seconds=300)` (a rate limit's `Retry-After`, a
-  short wait) is waited on by the call that started the run, which then
-  continues to the answer: `run_agent` returns the result, a stream goes on
-  past `PARKED` and `RESUMED`. The run is parked meanwhile, so if the process
-  stops, the next resume picks it up. A `signal` or `answer` in the same
-  process reaches the held call. `hold_parked_seconds=0` never holds.
-- **Anything else ends the stream** with `PARKED`, and the run waits for
-  whoever calls next: `signal(event)` from a webhook, `answer(...)` for an
-  approval, or `resume_stream(key)` / `--resume <key>` from a CLI or a later
-  request, which carries on from the parked state.
-- **Background tasks** hold short parks the same way
-  (`PersistentAgentConfig.background_hold_seconds`); a longer one resumes at
-  the start of the session's next chat turn, or on signal / answer.
-- **Two resumers, one run.** If two callers resume the same parked run, the
-  lease lets one drive it; the other gets `RunInUse`, and a resumer that read
-  the run before the first finished it steps back rather than repeat it.
+- **A timed wait is held in place.** A rate limit's `Retry-After`, or
+  `wait(seconds=...)`, is waited on by the call that started the run, which
+  then continues: the stream goes on past `PARKED` and `RESUMED`, and
+  `run_agent` returns the result. Waiting costs memory only, not CPU, however
+  long it is. The run is parked in the store meanwhile, so nothing is lost if
+  the process stops. `AgentRuntime(hold_parked_seconds=)` caps the hold
+  (None, the default, means no cap; 0 never holds, for a CLI that should exit
+  and `--resume` later).
+- **A wait for an event or an approval ends the stream** with `PARKED`.
+  Whoever sends it resumes the run, from any process: `signal(event, payload)`
+  from a webhook, `answer(...)` from your approval UI. In the process holding
+  the run, they reach the held call instead.
+- **A run whose holder is gone is taken over.** Each runtime watches its
+  queue in the store, starting on first use (or `await runtime.start()`). A
+  timed run still parked `adopt_after_seconds` (30) past its time lost its
+  holder (a crash, a deploy, a CLI that exited), so a live worker resumes it
+  and hands the result to `AgentRuntime(on_done=lambda ckp_id, result: ...)`,
+  since nobody is streaming it. No cron, no separate waker service.
+  `watch_parked=False` turns this off; `await runtime.aclose()` stops it.
+- **Explicit resume** is there when you want it: `resume_stream(key)` /
+  `--resume <key>` carries on a parked or crashed run and streams it.
+- **Two resumers, one run.** The lease lets one drive it; the other gets
+  `RunInUse`, and a resumer that read the run before the first finished it
+  steps back rather than repeat it.
+- **Background tasks** hold timed parks the same way
+  (`PersistentAgentConfig.background_hold_seconds`); one left by a stopped
+  process resumes at the session's next chat turn, or on signal / answer.
+
+**Which runs are whose.** A store can be shared, so each run records two
+things when it parks:
+
+- **Its queue**, `AgentRuntime(queue="billing")` (default `"default"`). A
+  runtime lists, signals, wakes and takes over only its own queue's runs.
+- **Its pipeline**: a fingerprint of the agent's id, prompt and tools (a
+  plan's: all its agents'). The runtime rebuilds the run from its own code on
+  resume, as a Temporal worker does, so if that code changed (a deploy that
+  renamed a tool, edited a prompt, added a plan agent) resuming raises
+  `PipelineChanged` instead of carrying on with the wrong pipeline.
+  `resume(key, allow_changed=True)` resumes it anyway.
+
+A pipeline you build by hand, outside a runtime, can be resumed only by the
+code that built it. Register it with a runtime to have any worker resume it.
 
 **Pause.** `await runtime.pause(ckp_id)` from any process, or `agent.pause()`
 in process. The run parks after its current phase (a tool already running
@@ -1184,11 +1210,10 @@ Anything else the agent calls can park the run too, by raising
 `ParkRun(until=..., event=..., reason=...)`: for example, a model client that
 stops at a spend cap or outside business hours.
 
-**Resuming long waits on a schedule (opt-in).** To have runs whose time came
-resumed without being asked, call `await runtime.wake_due()` from cron, or run
-`asyncio.create_task(runtime.run_waker(on_done=deliver))` in a worker. Results
-go to `on_done(ckp_id, result)`, since their caller was told "parked". It's
-safe on several workers: a run's lease lets only one resume it.
+**Without a process that stays up** (serverless, scheduled jobs), call
+`await runtime.wake_due()` from cron: it resumes every run in the queue whose
+time has come. It's safe on several workers: a run's lease lets only one
+resume it.
 
 **Drain on shutdown.** `runtime.running()` lists the agent runs this runtime is
 driving; `await runtime.drain(timeout=30)` pauses them all and returns once

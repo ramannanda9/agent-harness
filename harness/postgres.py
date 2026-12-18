@@ -70,6 +70,9 @@ CREATE INDEX IF NOT EXISTS ah_parked_until ON ah_parked (until) WHERE until IS N
 CREATE INDEX IF NOT EXISTS ah_parked_event ON ah_parked (event) WHERE event IS NOT NULL;
 -- Every event a parked root (or a run below it) waits for.
 ALTER TABLE ah_parked ADD COLUMN IF NOT EXISTS events TEXT[];
+-- Which runtime's runs these are (AgentRuntime(queue=)): a worker reads only its own.
+ALTER TABLE ah_parked ADD COLUMN IF NOT EXISTS queue TEXT NOT NULL DEFAULT 'default';
+CREATE INDEX IF NOT EXISTS ah_parked_queue_until ON ah_parked (queue, until);
 CREATE TABLE IF NOT EXISTS ah_pause_requests (
     key TEXT PRIMARY KEY,
     at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -244,10 +247,11 @@ class PostgresCheckpointStore(_Postgres):
         async with self._tx() as conn:
             await conn.execute(
                 """
-                INSERT INTO ah_parked (key, info, until, event, events, at)
-                VALUES (%s, %s, %s, %s, %s, now())
+                INSERT INTO ah_parked (key, info, until, event, events, queue, at)
+                VALUES (%s, %s, %s, %s, %s, %s, now())
                 ON CONFLICT (key) DO UPDATE SET info = EXCLUDED.info, until = EXCLUDED.until,
-                    event = EXCLUDED.event, events = EXCLUDED.events, at = now()
+                    event = EXCLUDED.event, events = EXCLUDED.events, queue = EXCLUDED.queue,
+                    at = now()
                 """,
                 (
                     run_id,
@@ -255,6 +259,7 @@ class PostgresCheckpointStore(_Postgres):
                     float(until) if isinstance(until, int | float) else None,
                     info.get("event"),
                     parked_events(info) or None,
+                    str(info.get("queue") or "default"),
                 ),
             )
             await conn.execute("DELETE FROM ah_pause_requests WHERE key = %s", (run_id,))
@@ -264,17 +269,21 @@ class PostgresCheckpointStore(_Postgres):
             await conn.execute("DELETE FROM ah_parked WHERE key = %s", (run_id,))
             await conn.execute("DELETE FROM ah_pause_requests WHERE key = %s", (run_id,))
 
-    async def parked(self, *, due_by: float | None = None, event: str | None = None) -> list[dict]:
-        """Parked runs, oldest first: all, or those due by a time or waiting for an event."""
+    async def parked(
+        self, *, due_by: float | None = None, event: str | None = None, queue: str | None = None
+    ) -> list[dict]:
+        """Parked runs, oldest first: all, or those due by a time or waiting for an
+        event; only one queue's (``AgentRuntime(queue=)``) when given."""
         async with self._tx() as conn:
             cur = await conn.execute(
                 """
                 SELECT key, info, extract(epoch FROM at) FROM ah_parked
-                WHERE (%s::float8 IS NULL AND %s::text IS NULL)
-                   OR until <= %s::float8 OR event = %s::text OR %s::text = ANY(events)
+                WHERE (%s::text IS NULL OR queue = %s::text)
+                  AND ((%s::float8 IS NULL AND %s::text IS NULL)
+                   OR until <= %s::float8 OR event = %s::text OR %s::text = ANY(events))
                 ORDER BY at
                 """,
-                (due_by, event, due_by, event, event),
+                (queue, queue, due_by, event, due_by, event, event),
             )
             rows = await cur.fetchall()
         return [{**json.loads(info), "key": key, "at": float(at)} for key, info, at in rows]

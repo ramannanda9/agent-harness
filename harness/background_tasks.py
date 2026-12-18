@@ -101,7 +101,7 @@ class BackgroundTaskManager:
         apply_overrides: Callable[[Any], None],
         session_message_factory: Callable[[str], Any],
         defer_approvals: bool = False,
-        hold_parked_seconds: float = 300.0,
+        hold_parked_seconds: float | None = None,
     ) -> None:
         self._coordinator = coordinator
         self._session_store = session_store
@@ -415,17 +415,23 @@ class BackgroundTaskManager:
                 task.error = last_error or "sub-agent stream ended without TASK_DONE"
         await self._save(task)
 
-    # ── Holding a short park ──────────────────────────────────────────────────
+    # ── Holding a timed park ──────────────────────────────────────────────────
 
     async def _after_park(self, task: BackgroundTaskState) -> None:
-        """Hold a short timed park here; a longer one waits for the next caller."""
+        """Hold a timed park here (within the cap, if any); otherwise it waits
+        for the session's next chat turn, a signal or an answer."""
         until = (task.parked or {}).get("until")
         reason = (task.parked or {}).get("reason")
         if (
-            self._hold_parked_seconds <= 0
-            or reason == "paused"
+            reason == "paused"
             or not isinstance(until, int | float)
-            or until - time.time() > self._hold_parked_seconds
+            or (
+                self._hold_parked_seconds is not None
+                and (
+                    self._hold_parked_seconds <= 0
+                    or until - time.time() > self._hold_parked_seconds
+                )
+            )
         ):
             return
         await asyncio.sleep(max(until - time.time(), 0.0))

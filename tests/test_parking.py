@@ -103,6 +103,8 @@ def runtime_for(store, llm, world: World, *, hitl=(), approver=None) -> AgentRun
         llm=llm,
         checkpoint_store=store,
         approver=approver,
+        hold_parked_seconds=0,  # these test parking itself: never held, never taken over
+        watch_parked=False,
     )
 
 

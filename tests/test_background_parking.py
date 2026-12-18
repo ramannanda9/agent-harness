@@ -538,7 +538,7 @@ async def test_drain_parks_running_runs_for_another_worker(tmp_path):
     ledger.release.set()  # the running call finishes; the run parks before the next step
     [key] = await draining
     parked = await run
-    assert parked["parked"] == {"reason": "paused"} and rt.running() == []
+    assert parked["parked"]["reason"] == "paused" and rt.running() == []
     assert ledger.charges == []
 
     result = await runtime().resume_agent(key)  # the next worker
@@ -580,7 +580,7 @@ async def test_a_chat_turn_wakes_its_sessions_due_tasks(stores):
 async def test_a_short_rate_limit_resumes_the_task_by_itself(stores):
     s, ledger = sid(), Ledger()
     pay = {"action": "charge", "args": {"amount": 4}}
-    app = worker(stores, ledger, pay, limited=1, retry="0.05", hold=300)
+    app = worker(stores, ledger, pay, limited=1, retry="0.05", hold=None)  # the default
     started = await app.start_background_subagent(s, "helper", "pay 4")
     done = await until(app, s, started.task_id, "done")  # nobody woke it
     assert done.answer == "ok: charged 4" and ledger.charges == [4]

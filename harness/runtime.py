@@ -383,6 +383,17 @@ def _parked(event: Any) -> dict:
     return parked_result(event.agent_id, event.payload)
 
 
+def _check_pipeline(
+    key: str, parked: dict[str, Any] | None, tags: dict[str, Any], allow_changed: bool
+) -> None:
+    """Refuse to resume a parked run under a pipeline other than the one it parked in."""
+    from harness.parking import PipelineChanged
+
+    was = (parked or {}).get("pipeline")
+    if was and not allow_changed and was != tags.get("pipeline"):
+        raise PipelineChanged(key)
+
+
 async def _collect(stream: AsyncIterator[Any]) -> dict:
     """Drain a root run's events into its result: the answer, an error, or parked."""
     from harness.events import EventType
@@ -451,9 +462,22 @@ class AgentRuntime:
         planner_llm: Any | None = None,
         synthesizer_llm: Any | None = None,
         # ── Parked runs (harness/parking.py) ──────────────────────────────────
-        # A run that parks with a wake time this close is held in place: the
-        # call that started it waits and continues (0: never hold).
-        hold_parked_seconds: float = 300.0,
+        # A run that parks with a wake time is held in place: the call that
+        # started it waits (costing only memory) and continues. None: however
+        # long; a number caps it; 0 never holds (a CLI that should exit).
+        hold_parked_seconds: float | None = None,
+        # Which runs are this runtime's, on a store others share: it parks,
+        # lists, signals and takes over only its queue's runs.
+        queue: str = "default",
+        # Take over this queue's timed runs whose holder is gone (a crash, a
+        # deploy), once they're adopt_after_seconds past due: a check every
+        # watch_interval seconds, started on first use or by start().
+        watch_parked: bool = True,
+        watch_interval: float = 15.0,
+        adopt_after_seconds: float = 30.0,
+        # Where a run taken over delivers its result: ``(ckp_id, result)``,
+        # since nobody is streaming it. May be async.
+        on_done: Callable[[str, dict[str, Any]], Any] | None = None,
     ) -> None:
         self._agent_registry = agent_registry
         self._tool_registry = tool_registry
@@ -491,8 +515,14 @@ class AgentRuntime:
         self._checkpoint_store = checkpoint_store
         # Agent runs this runtime is driving right now, by ckp_id (drain / running).
         self._active: dict[str, Any] = {}
-        self._draining = False  # set by drain(): run_waker stops resuming runs
+        self._draining = False  # set by drain(): no more holding or taking over
         self._hold_parked_seconds = hold_parked_seconds
+        self._queue = queue
+        self._watch_parked = watch_parked
+        self._watch_interval = watch_interval
+        self._adopt_after_seconds = adopt_after_seconds
+        self._on_done = on_done
+        self._watcher: asyncio.Task[None] | None = None
         # Runs held in place by the call that started them: key -> a future
         # resolved with (wake, decisions) by a signal or answer in this process.
         self._held: dict[str, asyncio.Future[Any]] = {}
@@ -553,24 +583,12 @@ class AgentRuntime:
         direct ``run_agent_stream`` callers where there's no preceding
         classifier or router call).
         """
-        from agents.base import BaseAgent
 
         if guard is None:
             guard = BudgetGuard(self._guardrail_config)
             self._attach_budget(guard)
 
-        config = self._agent_registry.get(agent_id)
-        agent = BaseAgent(
-            config=config,
-            tools=self._tool_registry.get_subset(config.allowed_tools),
-            memory=self._memory,
-            tracer=tracer,
-            guard=guard,
-            llm=self._llm,
-            checkpoint_store=self._checkpoint_store,
-            steering_source_factory=self._steering_source_factory,
-            approver=self._approver,
-        )
+        agent = self._new_agent(self._agent_registry.get(agent_id), tracer, guard)
         from harness.events import EventType
         from harness.utils import fire
 
@@ -601,6 +619,7 @@ class AgentRuntime:
         *,
         decisions: dict[str, Any] | None = None,
         wake: dict[str, Any] | None = None,
+        allow_changed: bool = False,
     ) -> dict:
         """
         Restore and continue an agent run from a checkpoint.
@@ -618,7 +637,8 @@ class AgentRuntime:
         harness/parking.py). ``decisions`` (approval_id -> ApprovalResponse)
         answers a deferred approval; ``wake`` ({"event", "payload"} or {"at"}) is
         what woke a run parked on a wait. ``answer``, ``signal`` and ``wake_due``
-        pass these for you.
+        pass these for you. A parked run whose agent's prompt or tools changed
+        since raises ``PipelineChanged``; ``allow_changed=True`` resumes it anyway.
         """
         from harness.runstate import RunState, load_state
 
@@ -630,7 +650,12 @@ class AgentRuntime:
         if not isinstance(load_state(checkpoint), RunState):
             raise ValueError(f"Checkpoint {ckp_id!r} is an orchestration, not an agent run.")
         return await _collect(
-            self._holding(ckp_id, self._resume_root(ckp_id, decisions=decisions, wake=wake))
+            self._holding(
+                ckp_id,
+                self._resume_root(
+                    ckp_id, decisions=decisions, wake=wake, allow_changed=allow_changed
+                ),
+            )
         )
 
     async def _resume_root(
@@ -639,12 +664,18 @@ class AgentRuntime:
         *,
         decisions: dict[str, Any] | None = None,
         wake: dict[str, Any] | None = None,
+        allow_changed: bool = False,
     ) -> AsyncIterator[BusEvent]:
-        """Resume a root run of either kind, handing it what woke it."""
+        """Resume a root run of either kind, handing it what woke it.
+
+        A parked run records the pipeline it parked under; one this runtime
+        builds differently raises ``PipelineChanged`` unless ``allow_changed``.
+        """
         from harness.runstate import OrchestratorState, load_state
 
         if self._checkpoint_store is None:
             raise RuntimeError("resuming needs a checkpoint_store")
+        self._start_watch()  # first use (answer, resume)
         checkpoint = await self._checkpoint_store.read(key)
         if checkpoint is None:
             raise KeyError(f"No checkpoint found for key={key!r}")
@@ -652,6 +683,7 @@ class AgentRuntime:
         if isinstance(state, OrchestratorState):
             # The orchestrator ends its own trace inside _execute_plan_stream.
             orchestrator, _tracer, _ = self._build_orchestrator(run_id=key)
+            _check_pipeline(key, state.parked, orchestrator._park_tags, allow_changed)
             orchestrator._decisions = dict(decisions or {})
             orchestrator._wake = wake
             async for event in self._tracked_key(
@@ -660,6 +692,7 @@ class AgentRuntime:
                 yield event
             return
         agent, tracer = self._agent_for_state(state)
+        _check_pipeline(key, state.parked, agent._park_tags, allow_changed)
         agent._decisions = dict(decisions or {})
         agent._wake = wake
         # state.run_id is the outer run_id; _resume_stream recomputes _ckp_id.
@@ -682,6 +715,7 @@ class AgentRuntime:
         from harness.events import EventType
         from harness.runlog import RunInUse
 
+        self._start_watch()  # first use: take over left-behind runs from now on
         resumed_here = False
         while True:
             parked: dict[str, Any] | None = None
@@ -693,13 +727,13 @@ class AgentRuntime:
                     yield event
             except RunInUse:
                 if resumed_here:
-                    return  # a waker resumed it first: the result goes to its on_done
+                    return  # another resumer won (a signal, a worker taking it over)
                 raise
             if parked is None:
                 return
             woken = await self._hold(key, parked)
             if woken is None:
-                return  # parked: whoever calls next (signal, answer, resume) resumes it
+                return  # parked: a signal, answer or resume, or a worker, carries on
             wake, decisions = woken
             resumed_here = True
             stream = self._resume_root(key, wake=wake, decisions=decisions)
@@ -708,15 +742,16 @@ class AgentRuntime:
         """Wait in place for a parked run's time, or for a signal or answer here.
 
         Returns (wake, decisions) to resume with, or None when the park isn't
-        one to hold: a pause, no wake time, one too far off, or draining.
+        one to hold: a pause, no wake time (an event or approval: whoever sends
+        it resumes the run, from any process), past the cap, or draining.
         """
         until = parked.get("until")
+        cap = self._hold_parked_seconds
         if (
             self._draining
-            or self._hold_parked_seconds <= 0
             or parked.get("reason") == "paused"
             or not isinstance(until, int | float)
-            or until - time.time() > self._hold_parked_seconds
+            or (cap is not None and (cap <= 0 or until - time.time() > cap))
         ):
             return None
         future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
@@ -778,7 +813,7 @@ class AgentRuntime:
         the ckp_ids that were running; raises ``TimeoutError`` if they haven't
         all stopped within ``timeout`` seconds.
         """
-        self._draining = True
+        self._draining = True  # the watcher stops at its next look
         for future in self._held.values():  # held calls return "parked" now
             if not future.done():
                 future.set_result(None)
@@ -800,6 +835,7 @@ class AgentRuntime:
                 "this needs a checkpoint store that can park runs "
                 "(FileCheckpointStore or PostgresCheckpointStore)"
             )
+        self._start_watch()  # first use (signal, parked, pause, wake_due)
         return self._checkpoint_store
 
     async def pause(self, ckp_id: str) -> None:
@@ -813,8 +849,8 @@ class AgentRuntime:
     async def parked(
         self, *, due_by: float | None = None, event: str | None = None
     ) -> list[dict[str, Any]]:
-        """Parked runs, oldest first: each ``{"key", "reason", "at", ...}``."""
-        return await self._parking_store().parked(due_by=due_by, event=event)
+        """This queue's parked runs, oldest first: each ``{"key", "reason", "at", ...}``."""
+        return await self._parking_store().parked(due_by=due_by, event=event, queue=self._queue)
 
     async def answer(
         self,
@@ -859,84 +895,99 @@ class AgentRuntime:
         wake = {"event": event, "payload": payload}
         entries = [
             e
-            for e in await self._parking_store().parked(event=event)
+            for e in await self._parking_store().parked(event=event, queue=self._queue)
             if not self._hand_to_holder(e["key"], wake, {})
         ]
         return await self._wake_each(entries, wake)
 
     async def wake_due(self, now: float | None = None) -> dict[str, dict]:
-        """Resume every run whose wait has come due (the waker calls this for you)."""
+        """Resume every run in this queue whose wait has come due, now.
+
+        For cron, where no process stays up to hold runs or watch for them.
+        A run some call is holding in this process is left to it.
+        """
         now = time.time() if now is None else now
         due = [
             e
-            for e in await self._parking_store().parked(due_by=now)
+            for e in await self._parking_store().parked(due_by=now, queue=self._queue)
             if isinstance(e.get("until"), int | float)
             and e["until"] <= now
             and e["key"] not in self._held
         ]
         return await self._wake_each(due, {"at": now})
 
-    async def run_waker(
-        self,
-        interval: float = 15.0,
-        *,
-        on_done: Callable[[str, dict[str, Any]], Any] | None = None,
-    ) -> None:
-        """Resume parked runs as their time comes, until cancelled or drained.
+    async def start(self) -> None:
+        """Start watching for left-behind runs now, rather than on first use.
 
-        Opt-in: nothing starts it. A run parks and its stream ends; whoever calls
-        next (``signal``, ``answer``, ``resume_stream``) resumes it, and a short
-        timed park is held in place by its caller. Run this only if you want
-        long timed waits resumed without being asked, as a task you own::
+        For a worker that should pick up runs a stopped worker left before it
+        serves anything itself.
+        """
+        self._start_watch()
 
-            waker = asyncio.create_task(runtime.run_waker(on_done=deliver))
+    async def aclose(self) -> None:
+        """Stop the watcher (parked runs stay parked, for the next worker)."""
+        watcher, self._watcher = self._watcher, None
+        if watcher is not None:
+            watcher.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await watcher
 
-        It looks for runs whose ``until`` has passed at least every ``interval``
-        seconds, and sooner when one is due sooner, and resumes each as its own
-        task, so one long run doesn't hold up the rest. Safe on several workers: a run
-        one of them resumed is skipped by the others (its lease). ``drain()``
-        stops it starting new resumes and pauses the ones it started.
+    def _start_watch(self) -> None:
+        from harness.parking import supports_parking
 
-        ``on_done(ckp_id, result)`` gets each resumed run's result, since whoever
-        started the run was told "parked" and has moved on: deliver it from there
-        (a webhook, a row, a queue). A run that parked again has ``"parked"`` in
-        its result. It may be async; its errors are logged.
+        if (
+            self._watcher is None
+            and self._watch_parked
+            and not self._draining
+            and supports_parking(self._checkpoint_store)
+        ):
+            self._watcher = asyncio.get_running_loop().create_task(self._watch())
+
+    async def _watch(self) -> None:
+        """Take over this queue's timed runs that nobody is holding any more.
+
+        A live holder resumes its run when it's due, which unparks it; a run
+        still parked ``adopt_after_seconds`` past due lost its holder (a crash,
+        a deploy, a CLI that exited), so this worker resumes it. Each as its
+        own task; the lease and the stale-state check keep two workers from
+        both running one. Results go to ``on_done``.
         """
         waking: dict[str, asyncio.Task[None]] = {}
 
-        async def wake(entry: dict[str, Any], now: float) -> None:
+        async def take_over(entry: dict[str, Any]) -> None:
+            key = entry["key"]
             try:
-                for key, result in (await self._wake_each([entry], {"at": now})).items():
-                    if on_done is not None:
-                        delivered = on_done(key, result)
+                for done_key, result in (await self._wake_each([entry], None)).items():
+                    if self._on_done is not None:
+                        delivered = self._on_done(done_key, result)
                         if inspect.isawaitable(delivered):
                             await delivered
-            except Exception:  # noqa: BLE001 - one run's failure must not stop the waker
-                logger.exception("waking parked run %s failed", entry.get("key"))
+            except Exception:  # noqa: BLE001 - one run's failure must not stop the watch
+                logger.exception("taking over parked run %s failed", key)
             finally:
-                waking.pop(entry["key"], None)
+                waking.pop(key, None)
 
         while not self._draining:
             now = time.time()
             try:
-                entries = await self._parking_store().parked()
+                entries = await self._parking_store().parked(queue=self._queue)
             except Exception:  # noqa: BLE001 - a store hiccup: try again next tick
                 logger.exception("listing parked runs failed")
                 entries = []
-            next_due = interval
+            next_look = self._watch_interval
             for entry in entries:
                 until, key = entry.get("until"), entry["key"]
                 if not isinstance(until, int | float):
-                    continue
-                if until > now:
-                    next_due = min(next_due, until - now)
-                    continue
-                if self._draining or key in waking or key in self._active or key in self._held:
-                    continue
-                waking[key] = asyncio.create_task(wake(entry, now))
-            await asyncio.sleep(max(next_due, 0.01))
+                    continue  # an event or approval: whoever sends it resumes it
+                adopt_at = until + self._adopt_after_seconds
+                if adopt_at > now:
+                    next_look = min(next_look, adopt_at - now)
+                elif key not in waking and key not in self._active and key not in self._held:
+                    waking[key] = asyncio.create_task(take_over(entry))
+            await asyncio.sleep(max(next_look, 0.01))
 
     async def _wake_each(self, entries: list[dict], wake: dict | None) -> dict[str, dict]:
+        from harness.parking import PipelineChanged
         from harness.runlog import RunInUse
 
         results: dict[str, dict] = {}
@@ -946,6 +997,9 @@ class AgentRuntime:
                 results[key] = await _collect(self._resume_root(key, wake=wake))
             except (RunInUse, KeyError):
                 continue  # another worker has it, or it finished meanwhile
+            except PipelineChanged:
+                # Left for someone to resume with allow_changed=True; the rest go on.
+                logger.warning("parked run %s needs a pipeline this runtime doesn't build", key)
         return results
 
     async def history(self, ckp_id: str) -> list[dict]:
@@ -989,15 +1043,22 @@ class AgentRuntime:
         Shared by ``resume_agent`` and ``resume_stream``, which constructed
         the same agent from the same checkpoint in two places.
         """
-        from agents.base import BaseAgent
 
         config = self._agent_registry.get(state.agent_id)
         guard = BudgetGuard(self._guardrail_config)
         self._attach_budget(guard)
         tracer = self._make_tracer()
+        return self._new_agent(config, tracer, guard), tracer
+
+    def _new_agent(self, config: Any, tracer: Any, guard: Any) -> Any:
+        """An agent as this runtime builds it, tagged with its queue and pipeline."""
+        from agents.base import BaseAgent
+        from harness.parking import agent_fingerprint
+
+        tools = self._tool_registry.get_subset(config.allowed_tools)
         agent = BaseAgent(
             config=config,
-            tools=self._tool_registry.get_subset(config.allowed_tools),
+            tools=tools,
             memory=self._memory,
             tracer=tracer,
             guard=guard,
@@ -1006,7 +1067,8 @@ class AgentRuntime:
             steering_source_factory=self._steering_source_factory,
             approver=self._approver,
         )
-        return agent, tracer
+        agent._park_tags = {"queue": self._queue, "pipeline": agent_fingerprint(config, tools)}
+        return agent
 
     async def _orchestrated(
         self, orchestrator: Any, stream: AsyncIterator[BusEvent]
@@ -1016,7 +1078,7 @@ class AgentRuntime:
         async for event in self._holding(key, self._tracked_key(orchestrator, key, stream)):
             yield event
 
-    async def resume_orchestration(self, run_id: str) -> dict:
+    async def resume_orchestration(self, run_id: str, *, allow_changed: bool = False) -> dict:
         """
         Restore and continue an orchestrated run from an orchestrator checkpoint.
 
@@ -1038,9 +1100,11 @@ class AgentRuntime:
         if not isinstance(state, OrchestratorState):
             raise ValueError(f"Checkpoint {run_id!r} is an agent run, not an orchestration.")
 
-        return await _collect(self._holding(run_id, self._resume_root(run_id)))
+        return await _collect(
+            self._holding(run_id, self._resume_root(run_id, allow_changed=allow_changed))
+        )
 
-    async def resume_stream(self, key: str):
+    async def resume_stream(self, key: str, *, allow_changed: bool = False):
         """
         Resume a checkpoint and stream BusEvents — dispatches on the state kind.
 
@@ -1059,10 +1123,10 @@ class AgentRuntime:
         if checkpoint is None:
             raise KeyError(f"No checkpoint found for key={key!r}")
 
-        async for event in self._holding(key, self._resume_root(key)):
+        async for event in self._holding(key, self._resume_root(key, allow_changed=allow_changed)):
             yield event
 
-    async def resume(self, key: str) -> dict:
+    async def resume(self, key: str, *, allow_changed: bool = False) -> dict:
         """
         Unified resume entry point — dispatches on the stored state kind:
           - orchestration → resume_orchestration
@@ -1080,8 +1144,8 @@ class AgentRuntime:
             raise KeyError(f"No checkpoint found for key={key!r}")
 
         if isinstance(load_state(checkpoint), OrchestratorState):
-            return await self.resume_orchestration(key)
-        return await self.resume_agent(key)
+            return await self.resume_orchestration(key, allow_changed=allow_changed)
+        return await self.resume_agent(key, allow_changed=allow_changed)
 
     def _build_orchestrator(
         self,
@@ -1095,7 +1159,7 @@ class AgentRuntime:
         classifier spending. When None, a fresh guard is created — the
         normal path for direct ``run_stream`` callers.
         """
-        from agents.base import BaseAgent
+        from harness.parking import plan_fingerprint
         from orchestrator.planner import EvalConfig, Orchestrator
 
         tracer = self._make_tracer()
@@ -1109,19 +1173,7 @@ class AgentRuntime:
 
         # state lives in memory, not agents — instantiate fresh per run
         agents = {
-            agent_id: BaseAgent(
-                config=self._agent_registry.get(agent_id),
-                tools=self._tool_registry.get_subset(
-                    self._agent_registry.get(agent_id).allowed_tools
-                ),
-                memory=self._memory,
-                tracer=tracer,
-                guard=guard,
-                llm=self._llm,
-                checkpoint_store=self._checkpoint_store,
-                steering_source_factory=self._steering_source_factory,
-                approver=self._approver,
-            )
+            agent_id: self._new_agent(self._agent_registry.get(agent_id), tracer, guard)
             for agent_id in self._agent_registry.all_ids()
         }
 
@@ -1140,6 +1192,7 @@ class AgentRuntime:
             checkpoint_store=self._checkpoint_store,
             run_id=run_id,
         )
+        orchestrator._park_tags = {"queue": self._queue, "pipeline": plan_fingerprint(agents)}
         return orchestrator, tracer, guard
 
     async def _classify(self, goal: str) -> str:

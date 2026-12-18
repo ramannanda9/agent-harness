@@ -43,16 +43,19 @@ once. A run can park only if every run above it can (and it keeps a run log);
 otherwise a deferred approval is a rejection and a wait or a rate limit is an
 error, as before.
 
-**The next caller resumes it.** A short timed park is held in place: the call
-that started the run waits and continues (``AgentRuntime(hold_parked_seconds=)``).
-Anything else ends the stream, and whoever calls next resumes it: ``signal``,
-``answer``, ``resume_stream``. ``wake_due`` / ``run_waker`` are opt-in, for
-resuming long waits on a schedule.
+**Who resumes it.** A timed park is held in place: the call that started the
+run waits and continues. An event or approval ends the stream; whoever sends it
+(``signal``, ``answer``) resumes the run. A timed run whose holder is gone is
+taken over by a worker watching its queue (``AgentRuntime(queue=)``), and a run
+records its pipeline so a changed one isn't resumed by mistake
+(``PipelineChanged``). ``wake_due`` serves cron where no process stays up.
 """
 
 from __future__ import annotations
 
 import email.utils
+import hashlib
+import json
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -228,3 +231,37 @@ def supports_parking(store: Any) -> bool:
         callable(getattr(store, name, None))
         for name in ("park", "unpark", "parked", "request_pause", "pause_requested")
     )
+
+
+class PipelineChanged(RuntimeError):
+    """A parked run's pipeline (prompt, tools, plan agents) isn't the one resuming it."""
+
+    def __init__(self, key: str) -> None:
+        super().__init__(
+            f"Run {key!r} parked under a different pipeline than this runtime builds "
+            "(its agent's prompt or tools, or a plan's agents, changed). Resume it with "
+            "allow_changed=True to carry on anyway."
+        )
+        self.key = key
+
+
+def agent_fingerprint(config: Any, tools: dict[str, Any]) -> str:
+    """What makes an agent the same agent on resume: its id, prompt and tools.
+
+    Tools are duck-typed, so each counts by name and implementing class.
+    """
+    shape = {
+        "agent_id": config.agent_id,
+        "system_prompt": config.system_prompt,
+        "tools": sorted(
+            f"{name}={type(tool).__module__}.{type(tool).__qualname__}"
+            for name, tool in tools.items()
+        ),
+    }
+    return hashlib.sha256(json.dumps(shape, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def plan_fingerprint(agents: dict[str, Any]) -> str:
+    """A plan's pipeline: every agent it can hand a task to."""
+    shape = sorted((aid, a._park_tags.get("pipeline", "")) for aid, a in agents.items())
+    return hashlib.sha256(json.dumps(shape).encode()).hexdigest()[:16]
