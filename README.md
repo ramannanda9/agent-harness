@@ -1139,6 +1139,15 @@ nothing that finished runs again.
 in process. The run parks after its current phase (a tool already running
 finishes first); `await runtime.resume_agent(ckp_id)` continues it.
 
+**Drain on shutdown.** `runtime.running()` lists the agent runs this runtime is
+driving; `await runtime.drain(timeout=30)` pauses them all and returns once
+they've parked, so a deploy or scale-down hands them to the next worker instead
+of killing them mid-step:
+
+```python
+loop.add_signal_handler(signal.SIGTERM, lambda: asyncio.create_task(runtime.drain(30)))
+```
+
 **Approvals that free the worker.** An approver that can't answer now sends the
 request on (a ticket, a message, a page) and raises `ApprovalDeferred`. The run
 parks with the request; the worker is free. When someone answers:
@@ -1199,6 +1208,15 @@ await app.wake_background_tasks()      # on a schedule
 await app.recover_background_tasks()   # when a worker starts
 ```
 
+- **Approved by the person in the chat.** By default
+  (`PersistentAgentConfig(background_approvals="chat")`) a task's gated call
+  parks and waits for the person: each chat turn starts with an
+  `APPROVAL_PENDING` event for it, `/tasks` lists it, and the person answers
+  with `/tasks approve <task_id>`, `/tasks deny <task_id>` or
+  `/tasks approve <task_id> <guidance>` (skip the call and steer instead). A UI
+  calls `app.pending_approvals(session_id)` and `answer_background_task(...)`.
+  The model can't answer: there's no tool for it. `"inherit"` uses the
+  sub-agent's own approver, or the terminal prompt, as before.
 - **Parked.** A deferred approval, a wait or a pause parks the task:
   `/tasks` shows it as `parked` with what it waits for. The calls above resume
   it, and its result is collected as usual.
@@ -1206,7 +1224,12 @@ await app.recover_background_tasks()   # when a worker starts
   whose process stopped, from the sub-agent's run log. A task a live worker is
   still driving is left alone: its lease refuses the resume.
 - **Cancelled anywhere.** A parked task is cancelled at once; one running in
-  another process is asked to pause and is cancelled at its next step.
+  another process is asked to pause and is cancelled at its next step. A task
+  nobody is driving any more (its process stopped) is cancelled at once, so a
+  stuck `running` task can always be cleared.
+- **Left behind without a run log.** `recover_background_tasks` marks a task
+  failed when the process on this machine that was running it is gone; one
+  started on another host is left for `cancel`.
 
 ## Console rendering
 

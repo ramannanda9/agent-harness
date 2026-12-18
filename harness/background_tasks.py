@@ -25,6 +25,8 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+import os
+import socket
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
@@ -77,6 +79,9 @@ class BackgroundTaskState:
     # The sub-agent run's checkpoint key, and why it is parked (harness.parking).
     ckp_id: str = ""
     parked: dict[str, Any] | None = None
+    # Which process is driving it: "<host>:<pid>:<nonce>", so a task whose
+    # process is gone can be told from one running elsewhere.
+    owner: str = ""
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> BackgroundTaskState:
@@ -95,15 +100,20 @@ class BackgroundTaskManager:
         session_id_provider: Callable[[], str],
         apply_overrides: Callable[[Any], None],
         session_message_factory: Callable[[str], Any],
+        defer_approvals: bool = False,
     ) -> None:
         self._coordinator = coordinator
         self._session_store = session_store
         self._session_id_provider = session_id_provider
         self._apply_overrides = apply_overrides
         self._session_message_factory = session_message_factory
+        # Park a task's gated calls for the person instead of asking the
+        # sub-agent's approver (PersistentAgentConfig.background_approvals).
+        self._defer_approvals = defer_approvals
         self._kept = all(callable(getattr(session_store, n, None)) for n in _STORE_METHODS)
         self._tasks: dict[str, BackgroundTaskState] = {}  # when the store can't keep them
         self._handles: dict[str, asyncio.Task[None]] = {}
+        self._owner = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:6]}"
 
     # ── Records ───────────────────────────────────────────────────────────────
 
@@ -157,6 +167,7 @@ class BackgroundTaskManager:
             agent_id=agent_id,
             instruction=instruction,
             ckp_id=worker._checkpoint_key(task_id),
+            owner=self._owner,
         )
         await self._save(task)
         self._spawn(task, worker.run_stream(task=instruction, run_id=task_id))
@@ -188,13 +199,17 @@ class BackgroundTaskManager:
             await self._save(task)
         elif task.status == "parked":
             await self._finish_cancel(task)
-        elif task.status == "running":  # running in another process: ask it to stop
+        elif task.status in ("running", "cancelling"):  # not running here
             store = self._store_for(task.agent_id)
-            if not supports_parking(store):
-                raise ValueError(f"background task {task_id} is running in another process")
-            await store.request_pause(task.ckp_id)
-            task.status = "cancelling"
-            await self._save(task)
+            if supports_parking(store) and await self._driven_elsewhere(task, store):
+                await store.request_pause(task.ckp_id)  # cancelled when it parks
+                task.status = "cancelling"
+                await self._save(task)
+            else:
+                # Nobody is driving it (its process stopped), or nothing could
+                # stop it if somebody were: mark it. A live run that finishes
+                # after all writes its own result over this.
+                await self._finish_cancel(task)
         return task
 
     # ── Parked tasks (harness/parking.py) ─────────────────────────────────────
@@ -255,6 +270,12 @@ class BackgroundTaskManager:
                 continue
             store = self._store_for(task.agent_id)
             if not supports_log(store):
+                if _owner_gone(task.owner, self._owner):
+                    task.status = "failed"
+                    task.error = "its process stopped, and nothing was saved to resume from"
+                    await self._save(task)
+                continue
+            if await self._driven_elsewhere(task, store):
                 continue
             if await store.read(task.ckp_id) is None:
                 task.status, task.error = "failed", "stopped before it recorded any progress"
@@ -286,6 +307,7 @@ class BackgroundTaskManager:
         worker._decisions = dict(decisions or {})
         worker._wake = wake
         task.status, task.parked, task.error = "running", None, ""
+        task.owner = self._owner
         await self._save(task)
         self._spawn(task, worker._resume_stream(load_state(checkpoint)))
         return copy_background_task(task)
@@ -306,7 +328,20 @@ class BackgroundTaskManager:
         worker._can_park = worker._checkpoint_resume_enabled and supports_log(
             worker._checkpoint_store
         )
+        if worker._can_park and self._defer_approvals:
+            worker._approver = _defer_to_person
         return worker
+
+    async def _driven_elsewhere(self, task: BackgroundTaskState, store: Any) -> bool:
+        """Is some live worker driving this task's run? Its lease says so."""
+        lease = getattr(store, "lease", None)
+        if not callable(lease):
+            return not _owner_gone(task.owner, self._owner)
+        try:
+            async with lease(task.ckp_id):
+                return False
+        except RunInUse:
+            return True
 
     def _store_for(self, agent_id: str) -> Any:
         agent = find_agent(self._coordinator, agent_id)
@@ -398,6 +433,34 @@ class BackgroundTaskManager:
             tools.setdefault(name, tool)
             if name not in self._coordinator.config.allowed_tools:
                 self._coordinator.config.allowed_tools.append(name)
+
+
+async def _defer_to_person(req: Any) -> Any:
+    """The chat's approver for background tasks: park, and wait for the person."""
+    from harness.parking import ApprovalDeferred
+
+    raise ApprovalDeferred
+
+
+def _owner_gone(owner: str, me: str) -> bool:
+    """Whether the process that was driving a task has stopped, as far as we can tell.
+
+    Ours (but no longer running here) is gone; another process on this host is
+    gone if its pid is; one on another host can't be checked, so isn't.
+    """
+    if not owner or owner == me:
+        return True
+    host, _, rest = owner.partition(":")
+    pid = rest.partition(":")[0]
+    if host != socket.gethostname() or not pid.isdigit():
+        return False
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return False  # alive (or this process, under another manager): leave it
 
 
 def copy_background_task(task: BackgroundTaskState) -> BackgroundTaskState:

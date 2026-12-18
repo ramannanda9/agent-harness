@@ -81,7 +81,7 @@ SLASH_COMMAND_SPECS: tuple[SlashCommandSpec, ...] = (
         "/tasks",
         "List or collect background sub-agent tasks",
         category="Inspect",
-        arg_hint="[collect|cancel] [id|all]",
+        arg_hint="[collect|cancel|approve|deny] [id|all]",
         arg_kind="task_control",
     ),
     SlashCommandSpec(
@@ -283,8 +283,14 @@ class PersistentCommandHandler:
         parts = message[len(command) :].strip().split()
         if not parts:
             return self._result(session_id, await _format_background_tasks(self._app, session_id))
+        if parts[0] in {"approve", "deny"}:
+            return await self._answer_task(message, command, session_id)
         if len(parts) != 2 or parts[0] not in {"collect", "cancel"}:
-            return self._result(session_id, "usage: /tasks [collect|cancel] [task_id|all]")
+            return self._result(
+                session_id,
+                "usage: /tasks [collect|cancel] [task_id|all]  |  "
+                "/tasks approve <task_id> [correction]  |  /tasks deny <task_id>",
+            )
         action, target = parts
         try:
             if target == "all":
@@ -310,6 +316,31 @@ class PersistentCommandHandler:
             return self._result(session_id, f"cancelled background task {task.task_id}")
         except ValueError as exc:
             return self._result(session_id, f"cannot {action} background task: {exc}")
+
+    async def _answer_task(
+        self, message: str, command: str, session_id: str
+    ) -> PersistentCommandResult:
+        """The person answers a background task's pending approval. A command, not
+        a tool: the model never answers an approval."""
+        action, _, rest = message[len(command) :].strip().partition(" ")
+        task_id, _, correction = rest.strip().partition(" ")
+        if not task_id:
+            return self._result(session_id, f"usage: /tasks {action} <task_id>")
+        pending = {p["task_id"]: p for p in await self._app.pending_approvals(session_id)}
+        if task_id not in pending:
+            return self._result(session_id, f"background task {task_id} isn't waiting for approval")
+        try:
+            await self._app.answer_background_task(
+                session_id,
+                task_id,
+                pending[task_id]["approval_id"],
+                approved=action == "approve",
+                correction=correction.strip() or None if action == "approve" else None,
+            )
+        except ValueError as exc:
+            return self._result(session_id, f"cannot {action} background task: {exc}")
+        verb = "approved" if action == "approve" else "denied"
+        return self._result(session_id, f"{verb} {pending[task_id]['tool']}; {task_id} resumed")
 
     async def _cmd_background(
         self, *, message: str, command: str, session_id: str

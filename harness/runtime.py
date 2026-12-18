@@ -8,6 +8,7 @@ harness/registry.py — AgentRegistry + ToolRegistry.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import uuid
@@ -461,6 +462,8 @@ class AgentRuntime:
 
             checkpoint_store = FileCheckpointStore()
         self._checkpoint_store = checkpoint_store
+        # Agent runs this runtime is driving right now, by ckp_id (drain / running).
+        self._active: dict[str, Any] = {}
 
     def _attach_budget(self, guard: Any) -> None:
         """Wire the per-run budget guard into every distinct LLM instance.
@@ -541,7 +544,7 @@ class AgentRuntime:
         from harness.utils import fire
 
         final_result: dict | None = None
-        async for event in agent.run_stream(task, run_id=run_id):
+        async for event in self._tracked(agent, run_id, agent.run_stream(task, run_id=run_id)):
             if event.type == EventType.TASK_DONE:
                 final_result = event.payload
             yield event
@@ -605,7 +608,7 @@ class AgentRuntime:
         tracer.start_run(state.run_id, state.task)
         result: dict = {}
         try:
-            async for event in agent._resume_stream(state):
+            async for event in self._tracked(agent, state.run_id, agent._resume_stream(state)):
                 if event.type == EventType.TASK_DONE:
                     result = event.payload
                 elif event.type == EventType.ERROR:
@@ -617,6 +620,45 @@ class AgentRuntime:
         return result
 
     # ── Parked runs (harness/parking.py) ──────────────────────────────────────
+
+    async def _tracked(self, agent: Any, run_id: str, stream: Any):
+        """Pass a run's events through, listed in ``running()`` while it goes."""
+        key_of = getattr(agent, "_checkpoint_key", None)
+        key = key_of(run_id) if callable(key_of) else f"{run_id}:{agent.config.agent_id}"
+        self._active[key] = agent
+        try:
+            async for event in stream:
+                yield event
+        finally:
+            if self._active.get(key) is agent:
+                del self._active[key]
+
+    def running(self) -> list[str]:
+        """ckp_ids of the agent runs this runtime is driving right now.
+
+        Single-agent runs (dispatch's simple path, run_agent, run_routed,
+        resume_agent); an orchestration's agents aren't listed.
+        """
+        return list(self._active)
+
+    async def drain(self, timeout: float | None = None) -> list[str]:
+        """Pause every run this runtime is driving, and wait for them to stop.
+
+        For a graceful shutdown (a SIGTERM handler, a deploy): each run parks
+        at its next phase boundary, so another worker can ``resume_agent`` it.
+        A run that can't park (no checkpoint store) runs to its end. Returns
+        the ckp_ids that were running; raises ``TimeoutError`` if they haven't
+        all stopped within ``timeout`` seconds.
+        """
+        keys = self.running()
+        for key in keys:
+            self._active[key].pause()
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while any(key in self._active for key in keys):
+            if deadline is not None and time.monotonic() > deadline:
+                raise TimeoutError(f"still running after {timeout}s: {self.running()}")
+            await asyncio.sleep(0.01)
+        return keys
 
     def _parking_store(self) -> Any:
         from harness.parking import supports_parking
@@ -828,7 +870,7 @@ class AgentRuntime:
             agent, tracer = self._agent_for_state(state)
             tracer.start_run(state.run_id, state.task)
             try:
-                async for event in agent._resume_stream(state):
+                async for event in self._tracked(agent, state.run_id, agent._resume_stream(state)):
                     yield event
             finally:
                 tracer.end_run()

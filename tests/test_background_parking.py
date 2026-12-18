@@ -129,7 +129,9 @@ def helper_script(*actions: dict):
     return react
 
 
-def worker(stores, ledger: Ledger, *actions: dict, approver=None, hitl=(), ckp=True):
+def worker(
+    stores, ledger: Ledger, *actions: dict, approver=None, hitl=(), ckp=True, approvals="chat"
+):
     """A PersistentAgent over the shared stores: one process."""
     make_sessions, make_ckp = stores
     llm = ScriptedLLM({"helper": helper_script(*actions)})
@@ -164,8 +166,14 @@ def worker(stores, ledger: Ledger, *actions: dict, approver=None, hitl=(), ckp=T
         approver=approver,
     )
     coordinator = agent("coordinator", "coordinator.", {"delegate_helper": SubAgentTool(helper)})
+    from harness.persistent import PersistentAgentConfig
+
     return PersistentAgent(
-        coordinator=coordinator, session_store=make_sessions(), memory=memory, llm=llm
+        coordinator=coordinator,
+        session_store=make_sessions(),
+        memory=memory,
+        llm=llm,
+        config=PersistentAgentConfig(background_approvals=approvals),
     )
 
 
@@ -216,24 +224,80 @@ async def test_two_tasks_on_one_sub_agent_dont_share_a_run(stores):
 # ── Parked tasks ─────────────────────────────────────────────────────────────
 
 
-async def test_a_deferred_approval_parks_the_task_until_answered(stores):
-    s, ledger, approver = sid(), Ledger(), Approver()
+async def test_a_gated_call_parks_the_task_for_the_person(stores):
+    s, ledger = sid(), Ledger()
     pay = {"action": "charge", "args": {"amount": 9}}
-    app = worker(stores, ledger, pay, approver=approver, hitl=["charge"])
+    app = worker(stores, ledger, pay, hitl=["charge"])
     started = await app.start_background_subagent(s, "helper", "pay 9")
     task = await until(app, s, started.task_id, "parked")
     assert task.parked["reason"] == "approval" and ledger.charges == []
     with pytest.raises(ValueError):
         await app.collect_background_task(s, task.task_id)
 
-    approval_id = task.parked["approval"]["approval_id"]
-    other = worker(stores, ledger, pay, approver=approver, hitl=["charge"])  # answered elsewhere
+    [pending] = await app.pending_approvals(s)
+    assert pending["task_id"] == task.task_id and pending["tool"] == "charge"
+    assert pending["args"] == {"amount": 9}
+
+    other = worker(stores, ledger, pay, hitl=["charge"])  # answered on another worker
     with pytest.raises(ValueError):
         await other.answer_background_task(s, task.task_id, "not-this-one", approved=True)
-    await other.answer_background_task(s, task.task_id, approval_id, approved=True)
+    await other.answer_background_task(s, task.task_id, pending["approval_id"], approved=True)
     done = await until(other, s, task.task_id, "done")
     assert done.answer == "ok: charged 9" and ledger.charges == [9]
+    assert await other.pending_approvals(s) == []
+
+
+async def test_inherit_keeps_the_sub_agents_own_approver(stores):
+    s, ledger, approver = sid(), Ledger(), Approver()
+    pay = {"action": "charge", "args": {"amount": 9}}
+    app = worker(stores, ledger, pay, approver=approver, hitl=["charge"], approvals="inherit")
+    started = await app.start_background_subagent(s, "helper", "pay 9")
+    task = await until(app, s, started.task_id, "parked")  # this approver defers too
     assert len(approver.asked) == 1
+    await app.answer_background_task(
+        s, task.task_id, task.parked["approval"]["approval_id"], approved=False
+    )
+    assert (await until(app, s, task.task_id, "done")).status == "done"
+    assert ledger.charges == [] and len(approver.asked) == 1
+
+
+async def test_the_person_answers_in_the_chat(stores):
+    from harness.events import EventType
+    from harness.persistent_controls import PersistentCommandHandler
+
+    s, ledger = sid(), Ledger()
+    pay = {"action": "charge", "args": {"amount": 9}}
+    app = worker(stores, ledger, pay, hitl=["charge"])
+    started = await app.start_background_subagent(s, "helper", "pay 9")
+    await until(app, s, started.task_id, "parked")
+
+    events = [e async for e in app.chat("anything new?", session_id=s)]
+    shown = [e for e in events if e.type == EventType.APPROVAL_PENDING]
+    assert [e.payload["task_id"] for e in shown] == [started.task_id]
+    assert shown[0].payload["tool"] == "charge"
+
+    controls = PersistentCommandHandler(app)
+    listing = (await controls.handle("/tasks", session_id=s)).text
+    assert "waiting for approval of charge" in listing
+    assert "isn't waiting" in (await controls.handle("/tasks approve bg_nope", session_id=s)).text
+    reply = await controls.handle(f"/tasks approve {started.task_id}", session_id=s)
+    assert reply.text.startswith("approved charge")
+    assert (await until(app, s, started.task_id, "done")).answer == "ok: charged 9"
+
+
+async def test_the_person_can_deny_in_the_chat(stores):
+    from harness.persistent_controls import PersistentCommandHandler
+
+    s, ledger = sid(), Ledger()
+    app = worker(stores, ledger, {"action": "charge", "args": {"amount": 9}}, hitl=["charge"])
+    started = await app.start_background_subagent(s, "helper", "pay 9")
+    await until(app, s, started.task_id, "parked")
+    reply = await PersistentCommandHandler(app).handle(
+        f"/tasks deny {started.task_id}", session_id=s
+    )
+    assert reply.text.startswith("denied charge")
+    await until(app, s, started.task_id, "done")
+    assert ledger.charges == []
 
 
 async def test_a_waiting_task_resumes_on_its_signal(stores):
@@ -263,7 +327,9 @@ async def test_a_timed_wait_resumes_when_due(stores):
 async def test_without_a_run_log_a_task_doesnt_park(stores):
     s, ledger = sid(), Ledger()
     pay = {"action": "charge", "args": {"amount": 9}}
-    app = worker(stores, ledger, pay, approver=Approver(), hitl=["charge"], ckp=False)
+    app = worker(
+        stores, ledger, pay, approver=Approver(), hitl=["charge"], ckp=False, approvals="inherit"
+    )
     started = await app.start_background_subagent(s, "helper", "pay 9")
     task = await until(app, s, started.task_id, "done", "failed", "parked")
     assert task.status == "done" and ledger.charges == []  # the deferral was a rejection
@@ -343,3 +409,107 @@ async def test_a_task_running_elsewhere_is_cancelled_at_its_next_step(stores):
     assert ledger.charges == []
     _, make_ckp = stores
     assert await make_ckp().read(task.ckp_id) is None
+
+
+# ── Tasks a stopped process left behind ──────────────────────────────────────
+
+
+def dead_pid() -> int:
+    import subprocess
+
+    proc = subprocess.Popen(["true"])
+    proc.wait()
+    return proc.pid
+
+
+async def left_running(app: PersistentAgent, s: str, owner: str, **extra) -> str:
+    """A record a process wrote before it stopped: running, and nobody driving it."""
+    task_id = f"bg_{uuid.uuid4().hex[:12]}"
+    await app._session_store.save_background_task(
+        {
+            "task_id": task_id,
+            "session_id": s,
+            "agent_id": "helper",
+            "instruction": "x",
+            "status": "running",
+            "ckp_id": f"{task_id}:helper",
+            "owner": owner,
+            **extra,
+        }
+    )
+    return task_id
+
+
+async def test_a_task_whose_process_died_without_a_run_log_is_marked_failed(stores):
+    import socket
+
+    s, ledger = sid(), Ledger()
+    app = worker(stores, ledger, ckp=False)
+    gone = await left_running(app, s, f"{socket.gethostname()}:{dead_pid()}:x")
+    elsewhere = await left_running(app, s, "another-host:1:x")
+    await app.recover_background_tasks()
+    status = {t.task_id: t for t in await app.list_background_tasks(s)}
+    assert status[gone].status == "failed" and "process stopped" in status[gone].error
+    assert status[elsewhere].status == "running"  # can't tell: left alone
+
+
+async def test_a_stuck_task_can_always_be_cancelled(stores):
+    s, ledger = sid(), Ledger()
+    no_log = worker(stores, ledger, ckp=False)
+    elsewhere = await left_running(no_log, s, "another-host:1:x")
+    assert (await no_log.cancel_background_task(s, elsewhere)).status == "cancelled"
+
+    with_log = worker(stores, ledger)  # nobody holds its lease: cancelled at once
+    orphan = await left_running(with_log, s, "another-host:1:x")
+    assert (await with_log.cancel_background_task(s, orphan)).status == "cancelled"
+
+
+async def test_drain_parks_running_runs_for_another_worker(tmp_path):
+    from harness.runtime import AgentRegistry, AgentRuntime, ToolRegistry
+
+    ledger = Ledger()
+    llm = ScriptedLLM(
+        {
+            "helper": helper_script(
+                {"action": "slow", "args": {"q": "x"}}, {"action": "charge", "args": {"amount": 1}}
+            )
+        }
+    )
+
+    def runtime() -> AgentRuntime:
+        agents = AgentRegistry().register(
+            AgentConfig(
+                agent_id="helper",
+                role="r",
+                system_prompt="helper ReAct.",
+                allowed_tools=["slow", "charge"],
+                max_steps=10,
+            )
+        )
+        tools = ToolRegistry().register(Slow(ledger)).register(Charge(ledger))
+        return AgentRuntime(
+            agent_registry=agents,
+            tool_registry=tools,
+            memory=MemoryManager(
+                semantic_store=InMemorySemanticStore(),
+                episodic_store=InMemoryEpisodicStore(),
+                llm=llm,
+            ),
+            llm=llm,
+            checkpoint_store=FileCheckpointStore(tmp_path),
+        )
+
+    rt = runtime()
+    run = asyncio.create_task(rt.run_agent("helper", "slow then pay"))
+    await ledger.started.wait()
+    assert len(rt.running()) == 1
+    draining = asyncio.create_task(rt.drain(timeout=5))
+    await asyncio.sleep(0.02)
+    ledger.release.set()  # the running call finishes; the run parks before the next step
+    [key] = await draining
+    parked = await run
+    assert parked["parked"] == {"reason": "paused"} and rt.running() == []
+    assert ledger.charges == []
+
+    result = await runtime().resume_agent(key)  # the next worker
+    assert result["answer"] == "ok: charged 1" and ledger.charges == [1] and ledger.calls == 1

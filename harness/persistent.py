@@ -665,6 +665,11 @@ class PersistentAgentConfig:
     # immediately and to THIS session at the next compaction (where the
     # cache breaks anyway). Set to 0 to disable.
     async_reconcile_every_turns: int = 10
+    # How a background task's gated tool call is approved. "chat": it parks and
+    # waits for the person (shown at the start of each turn; answered with
+    # /tasks approve|deny), when its sub-agent keeps a run log. "inherit": the
+    # sub-agent's own approver, or the terminal prompt.
+    background_approvals: str = "chat"
     durable_signal_terms: tuple[str, ...] = (
         "remember",
         "don't forget",
@@ -724,6 +729,7 @@ class PersistentAgent:
                 role="assistant",
                 content=content,
             ),
+            defer_approvals=self._config.background_approvals == "chat",
         )
         self._background.install_tools()
         self._plan_mode = PlanModeController(
@@ -802,6 +808,28 @@ class PersistentAgent:
     ) -> BackgroundTaskState:
         """Append a finished background task result to the session transcript."""
         return await self._background.collect(session_id, task_id)
+
+    async def pending_approvals(self, session_id: str) -> list[dict[str, Any]]:
+        """Background tasks in this session parked on an approval the person owes.
+
+        Each ``{"task_id", "agent_id", "approval_id", "tool", "args"}``, oldest
+        first. For a UI: show them, and answer with ``answer_background_task``.
+        """
+        pending = []
+        for task in reversed(await self._background.list(session_id)):
+            parked = task.parked or {}
+            approval = parked.get("approval") or {}
+            if task.status == "parked" and parked.get("reason") == "approval":
+                pending.append(
+                    {
+                        "task_id": task.task_id,
+                        "agent_id": task.agent_id,
+                        "approval_id": approval.get("approval_id"),
+                        "tool": approval.get("tool"),
+                        "args": approval.get("args") or {},
+                    }
+                )
+        return pending
 
     async def answer_background_task(
         self,
@@ -891,6 +919,14 @@ class PersistentAgent:
         active_session_token = self._active_session_id.set(session_id)
         run_id = run_id or str(uuid.uuid4())
         try:
+            for pending in await self.pending_approvals(session_id):
+                yield BusEvent.approval_pending(
+                    pending["agent_id"],
+                    task_id=pending["task_id"],
+                    approval_id=pending["approval_id"],
+                    tool=pending["tool"],
+                    args=pending["args"],
+                )
             memory_context_text = await self._mem.context(session_id, message=message)
             prior_messages, pinned_priors = self._build_prior_messages(
                 state, memory_context_text=memory_context_text
