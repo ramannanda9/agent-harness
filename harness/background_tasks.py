@@ -480,7 +480,7 @@ class BackgroundTaskManager:
             except Exception:  # noqa: BLE001 - a store hiccup: try again next tick
                 logger.exception("waking background tasks failed")
             nudge.clear()
-            with contextlib.suppress(TimeoutError):
+            with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(nudge.wait(), timeout=max(next_due, 0.01))
 
     async def aclose(self) -> None:

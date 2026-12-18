@@ -734,7 +734,7 @@ class AgentRuntime:
         self._held[key] = future
         try:
             return await asyncio.wait_for(future, timeout=max(until - time.time(), 0.0))
-        except TimeoutError:
+        except asyncio.TimeoutError:  # not the builtin TimeoutError before 3.11
             return ({"at": time.time()}, {})
         finally:
             if self._held.get(key) is future:
@@ -975,7 +975,7 @@ class AgentRuntime:
                     continue
                 waking[key] = asyncio.create_task(wake(entry, now))
             nudge.clear()
-            with contextlib.suppress(TimeoutError):
+            with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(nudge.wait(), timeout=max(next_due, 0.01))
 
     async def _wake_each(self, entries: list[dict], wake: dict | None) -> dict[str, dict]:
