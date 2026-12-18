@@ -104,7 +104,9 @@ class Api:
         return f"{self.name} answered {q}"
 
 
-def runtime(tmp_path, llm, *tools, **config) -> AgentRuntime:
+def runtime(tmp_path, llm, *tools, hold=0.0, auto_wake=False, **config) -> AgentRuntime:
+    """Holding and the waker off unless a test is about them: these test parking."""
+    runtime_args = {"hold_parked_seconds": hold, "auto_wake": auto_wake}
     agents = AgentRegistry().register(
         AgentConfig(
             agent_id="a",
@@ -127,6 +129,7 @@ def runtime(tmp_path, llm, *tools, **config) -> AgentRuntime:
         ),
         llm=llm,
         checkpoint_store=FileCheckpointStore(tmp_path),
+        **runtime_args,
     )
 
 
@@ -246,7 +249,7 @@ async def test_parallel_calls_keep_what_ran_and_retry_what_was_refused(tmp_path)
     rt = runtime(tmp_path, Limited(both, refusals=0), a, b, ok)
     parked = await rt.run_agent("a", "hello")
     assert parked["parked"]["until"] == pytest.approx(time.time() + 60, abs=3)  # the latest
-    assert parked["parked"]["actions"] == [0, 1]
+    assert [h["action"] for h in parked["parked"]["held"]] == [0, 1]
 
     await rt.wake_due(now=due(parked))
     assert (a.calls, b.calls, ok.calls) == (2, 2, 1)  # c1 had run: not again

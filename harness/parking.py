@@ -33,15 +33,27 @@ can be found and woken without reading every log. ``FileCheckpointStore`` and
 approval or a wait, and resumes by its ckp_id, but can't be paused from outside,
 woken or signalled.
 
-Only a top-level run parks. A sub-agent's or an orchestrated agent's run is held by
-its parent, which can't be parked from inside: there a deferred approval is a
-rejection (the gate fails closed) and a wait is a tool error.
+**Parks go up, wakes come down.** A sub-agent's or a plan task's run parks into
+its parent: its own log records why, and the parent parks on that step with
+``reason="child"``, up to the root (the run a caller started). Only the root is in
+the parked index, with the earliest ``until``, every ``event`` and every pending
+approval of the runs below it. Waking, signalling, answering or pausing the root
+reaches the run that waits; one whose own condition hasn't come parks again at
+once. A run can park only if every run above it can (and it keeps a run log);
+otherwise a deferred approval is a rejection and a wait or a rate limit is an
+error, as before.
+
+**Nothing to schedule.** The runtime holds a short timed park in place (the call
+that started the run waits and continues), routes a signal or answer in the same
+process to the call holding the run, and starts its own waker for longer waits
+and for runs a stopped process left parked (``AgentRuntime(auto_wake=...)``).
 """
 
 from __future__ import annotations
 
 import email.utils
 import time
+from dataclasses import dataclass
 from typing import Any
 
 
@@ -66,6 +78,96 @@ class ParkRun(Exception):
         self.event = event
         self.note = note
         self.reason = reason  # what parked it, for /tasks and PARKED events
+
+
+@dataclass
+class ChildParked:
+    """A delegation's terminal value when its sub-agent parked (not a result)."""
+
+    agent_id: str
+    ckp_id: str
+    parked: dict[str, Any]
+
+
+# Parks whose calls run again on resume (a refused call; a child to continue),
+# as opposed to a wait, whose call gets what woke it as its observation.
+RERUN_REASONS = frozenset({"rate_limited", "child"})
+
+
+def parked_events(parked: dict[str, Any]) -> list[str]:
+    """Every event a parked run (or any run below it) waits for."""
+    events = list(parked.get("events") or [])
+    if parked.get("event") and parked["event"] not in events:
+        events.append(parked["event"])
+    return events
+
+
+def parked_approvals(parked: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every approval a parked run (or any run below it) waits for, oldest first."""
+    if parked.get("reason") == "approval" and parked.get("approval"):
+        return [parked["approval"]]
+    return list(parked.get("approvals") or [])
+
+
+def wake_meets(
+    parked: dict[str, Any], wake: dict[str, Any] | None, decisions: dict[str, Any]
+) -> bool:
+    """Whether what woke the root is what this run waits for.
+
+    No wake and no decisions is a forced resume (``resume_agent(key)``): go on.
+    A child park goes on if any child's condition is met; the rest park again.
+    """
+    if wake is None and not decisions:
+        return True
+    if any(a.get("approval_id") in decisions for a in parked_approvals(parked)):
+        return True
+    wake = wake or {}
+    if wake.get("event") is not None and wake["event"] in parked_events(parked):
+        return True
+    until = parked.get("until")
+    at = wake.get("at", time.time())
+    return isinstance(until, int | float) and until <= at
+
+
+def combine_held(held: list[dict[str, Any]]) -> dict[str, Any]:
+    """A parent's parked record from the calls it holds (children, rate limits).
+
+    It wakes at the earliest ``until`` below it, and on any event or answer any
+    of them waits for. Rate limits alone wait for the latest Retry-After.
+    """
+    untils = [h["until"] for h in held if isinstance(h.get("until"), int | float)]
+    children = [h for h in held if h["reason"] == "child"]
+    until = (min(untils) if children else max(untils)) if untils else None
+    events: list[str] = []
+    approvals: list[dict[str, Any]] = []
+    for h in held:
+        for e in h.get("events") or []:
+            if e not in events:
+                events.append(e)
+        approvals.extend(h.get("approvals") or [])
+    return {
+        "reason": "child" if children else "rate_limited",
+        "until": until,
+        "events": events,
+        "approvals": approvals,
+        "note": next((h.get("note") for h in held if h.get("note")), ""),
+        "held": held,
+    }
+
+
+def child_entry(action: int | str, child: ChildParked) -> dict[str, Any]:
+    """What a parent records about one parked child."""
+    return {
+        "action": action,
+        "reason": "child",
+        "agent_id": child.agent_id,
+        "ckp_id": child.ckp_id,
+        "child_reason": child.parked.get("reason"),
+        "until": child.parked.get("until"),
+        "events": parked_events(child.parked),
+        "approvals": parked_approvals(child.parked),
+        "note": child.parked.get("note", ""),
+    }
 
 
 class ApprovalDeferred(Exception):

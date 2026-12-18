@@ -30,6 +30,7 @@ import uuid
 from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
+from harness.parking import parked_events
 from harness.persistent import SessionMessage, SessionState, _now
 from harness.runlog import RunInUse, fold
 
@@ -67,6 +68,8 @@ CREATE TABLE IF NOT EXISTS ah_parked (
 );
 CREATE INDEX IF NOT EXISTS ah_parked_until ON ah_parked (until) WHERE until IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ah_parked_event ON ah_parked (event) WHERE event IS NOT NULL;
+-- Every event a parked root (or a run below it) waits for.
+ALTER TABLE ah_parked ADD COLUMN IF NOT EXISTS events TEXT[];
 CREATE TABLE IF NOT EXISTS ah_pause_requests (
     key TEXT PRIMARY KEY,
     at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -241,15 +244,17 @@ class PostgresCheckpointStore(_Postgres):
         async with self._tx() as conn:
             await conn.execute(
                 """
-                INSERT INTO ah_parked (key, info, until, event, at) VALUES (%s, %s, %s, %s, now())
+                INSERT INTO ah_parked (key, info, until, event, events, at)
+                VALUES (%s, %s, %s, %s, %s, now())
                 ON CONFLICT (key) DO UPDATE SET info = EXCLUDED.info, until = EXCLUDED.until,
-                    event = EXCLUDED.event, at = now()
+                    event = EXCLUDED.event, events = EXCLUDED.events, at = now()
                 """,
                 (
                     run_id,
                     _dumps(info),
                     float(until) if isinstance(until, int | float) else None,
                     info.get("event"),
+                    parked_events(info) or None,
                 ),
             )
             await conn.execute("DELETE FROM ah_pause_requests WHERE key = %s", (run_id,))
@@ -266,10 +271,10 @@ class PostgresCheckpointStore(_Postgres):
                 """
                 SELECT key, info, extract(epoch FROM at) FROM ah_parked
                 WHERE (%s::float8 IS NULL AND %s::text IS NULL)
-                   OR until <= %s::float8 OR event = %s::text
+                   OR until <= %s::float8 OR event = %s::text OR %s::text = ANY(events)
                 ORDER BY at
                 """,
-                (due_by, event, due_by, event),
+                (due_by, event, due_by, event, event),
             )
             rows = await cur.fetchall()
         return [{**json.loads(info), "key": key, "at": float(at)} for key, info, at in rows]

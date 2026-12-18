@@ -232,7 +232,9 @@ def _matches(entry: dict, due_by: float | None, event: str | None) -> bool:
     until = entry.get("until")
     if due_by is not None and isinstance(until, int | float) and until <= due_by:
         return True
-    return event is not None and entry.get("event") == event
+    from harness.parking import parked_events
+
+    return event is not None and event in parked_events(entry)
 
 
 class RedisCheckpointStore:

@@ -42,7 +42,18 @@ from typing import Any
 from harness.checkpoint import _ResumeHint
 from harness.events import BusEvent, EventType
 from harness.llm.reasoning import ReasoningEffort, validate_reasoning_effort
-from harness.parking import ApprovalDeferred, ParkRun, park_for, rate_limited, supports_parking
+from harness.parking import (
+    RERUN_REASONS,
+    ApprovalDeferred,
+    ChildParked,
+    ParkRun,
+    child_entry,
+    combine_held,
+    park_for,
+    rate_limited,
+    supports_parking,
+    wake_meets,
+)
 from harness.runlog import RunLog, supports_log
 from harness.runstate import ActionState, ActionStatus, ErrorKind, Phase, RunState
 from harness.skills import Skill
@@ -128,9 +139,10 @@ class AgentConfig:
     keep_history: bool = False
     # A model or tool call that fails with a rate limit (429 / overloaded, after
     # the SDK's own retries) parks the run until the provider's Retry-After, or
-    # this backoff; runtime.wake_due makes the same call again. Top-level runs
-    # with a run log only; elsewhere, and with this off, a rate-limited model
-    # call fails the run and a tool's error goes to the model, as before.
+    # this backoff; waking it makes the same call again. In a sub-agent or plan
+    # task it parks the root. Where nothing can park (no checkpoint store, a
+    # chat turn), and with this off, a rate-limited model call fails the run
+    # and a tool's error goes to the model, as before.
     park_on_rate_limit: bool = True
     rate_limit_backoff_seconds: float = 60.0
     # Cache tool results within a single run, keyed by (tool_name, args).
@@ -275,9 +287,14 @@ class BaseAgent:
         # hallucinates a recursive delegation chain gets stopped at a
         # bounded level rather than hanging the framework.
         self._subagent_depth: int = 0
-        # Parking (harness.parking). Only a top-level run parks; clones, which
-        # run as a sub-agent or an orchestrated task, can't.
+        # Parking (harness.parking). ``_can_park``: may this agent park as a root
+        # (clones can't unless told). ``_parent``: the run holding this one (a
+        # delegating agent, or the orchestrator); a child parks into it, and
+        # can only if every run above it can.
         self._can_park: bool = True
+        self._parent: Any = None
+        # What woke the root, handed down to the children this run resumes.
+        self._down_wake: dict[str, Any] | None = None
         self._pause_requested: bool = False
         # Approval decisions brought back to a run parked on a deferred
         # approval: approval_id -> ApprovalResponse, used instead of asking.
@@ -315,6 +332,8 @@ class BaseAgent:
         clone._subagent_depth = self._subagent_depth
         clone._steering = asyncio.Queue()
         clone._can_park = False
+        clone._parent = None
+        clone._down_wake = None
         clone._pause_requested = False
         clone._decisions = {}
         clone._wake = None
@@ -333,10 +352,20 @@ class BaseAgent:
         """
         self._pause_requested = True
 
+    def _is_root(self) -> bool:
+        """The run a caller started: nothing holds it."""
+        return self._parent is None and (not self._resume_key or self._resume_key == self._ckp_id)
+
     def _parkable(self) -> bool:
-        """Only a top-level run parks: an orchestrated or delegated one is held
-        by its parent, which can't be stopped from inside."""
-        return self._can_park and (not self._resume_key or self._resume_key == self._ckp_id)
+        """A root parks if it may; a child parks into its parent, so only when it
+        keeps a run log to resume from and every run above it can park too."""
+        if self._parent is not None:
+            return (
+                self._checkpoint_resume_enabled
+                and supports_log(self._checkpoint_store)
+                and bool(self._parent._parkable())
+            )
+        return self._can_park and self._is_root()
 
     def steer(self, text: str) -> None:
         """Inject human guidance to be consumed at the next ReAct step boundary.
@@ -520,6 +549,18 @@ class BaseAgent:
             if hasattr(self._guard, "restore"):
                 self._guard.restore(state.budget)
 
+        if state.parked is not None and not wake_meets(state.parked, self._wake, self._decisions):
+            # Woken for another run in the tree: still waiting, so park again
+            # without acting. Its log already says so; nothing to write.
+            yield BusEvent.parked(
+                self.config.agent_id,
+                ckp_id=self._ckp_id,
+                step=state.step,
+                phase=state.phase.value,
+                parked=state.parked,
+            )
+            return
+        self._down_wake = self._wake
         if state.parked is not None:
             self._settle_parked(state)
 
@@ -695,6 +736,8 @@ class BaseAgent:
             return False
         if self._pause_requested:
             return True
+        if self._parent is not None and await self._parent._pause_wanted():
+            return True  # pausing the root parks the tree
         store = self._checkpoint_store
         if self._checkpoint_resume_enabled and supports_parking(store):
             return bool(await store.pause_requested(self._ckp_id))
@@ -709,7 +752,8 @@ class BaseAgent:
         self._pause_requested = False
         await self._persist(state)
         store = self._checkpoint_store
-        if self._checkpoint_resume_enabled and supports_parking(store):
+        # Only the root is indexed: a child is found, and woken, through it.
+        if self._parent is None and self._checkpoint_resume_enabled and supports_parking(store):
             await store.park(self._ckp_id, {**state.parked, "agent_id": self.config.agent_id})
         return BusEvent.parked(
             self.config.agent_id,
@@ -724,13 +768,16 @@ class BaseAgent:
         the signalled event's payload, or that the time came (or didn't)."""
         parked = state.parked or {}
         state.parked = None
-        if parked.get("reason") == "rate_limited":
-            # Rate-limited calls run again. They were refused, not started, so
-            # they don't count as attempts (which would ask on_resume about them).
-            for index in parked.get("actions") or []:
-                if isinstance(index, int) and 0 <= index < len(state.actions):
-                    action = state.actions[index]
-                    action.attempts = max(action.attempts - 1, 0)
+        if parked.get("reason") in RERUN_REASONS:
+            # Held calls run again: a child continues from its own log, and a
+            # rate-limited call, refused rather than started, doesn't count as
+            # an attempt (which would ask on_resume about it).
+            for held in parked.get("held") or []:
+                index = held.get("action")
+                if held.get("reason") == "rate_limited" and isinstance(index, int):
+                    if 0 <= index < len(state.actions):
+                        action = state.actions[index]
+                        action.attempts = max(action.attempts - 1, 0)
             return
         if parked.get("reason") != "wait":
             return  # a pause continues as it was; an approval is asked or answered
@@ -1090,6 +1137,7 @@ class BaseAgent:
             await self._record(state)
 
         waits: list[tuple[ActionState, ParkRun]] = []
+        children: list[tuple[ActionState, ChildParked]] = []
 
         async def run_plain(action: ActionState, tool: Any) -> None:
             try:
@@ -1148,6 +1196,8 @@ class BaseAgent:
                                 started.invocation_id = captured
                                 await self._persist(state)
                         yield item
+                    elif isinstance(item, ChildParked):
+                        children.append((streaming[idx][0], item))  # parks up
                     else:
                         # Streaming tools yield exactly one non-BusEvent
                         # terminal value — the observation the parent records.
@@ -1161,32 +1211,45 @@ class BaseAgent:
         elif plain_tasks:
             await asyncio.gather(*plain_tasks)
 
-        held = await self._park_on_wait(state, waits, land)
+        held = await self._park_on_wait(state, waits, children, land)
         for action in actions:
             if not any(action is h for h in held):
                 action.status = ActionStatus.EXECUTED
 
-    async def _park_on_wait(self, state: RunState, waits: list, land: Any) -> list[ActionState]:
-        """Turn what tools asked for into a park.
+    async def _park_on_wait(
+        self, state: RunState, waits: list, children: list, land: Any
+    ) -> list[ActionState]:
+        """Turn what this step's calls asked for into a park.
 
-        A wait: the first one parks the run (the rest are refused), and its call
-        stays APPROVED until :meth:`_settle_parked` gives it an observation.
-        Rate-limited calls, with no wait among them: the run parks until the
-        latest Retry-After, and every one of them stays APPROVED to run again.
-        Returns the actions held for the resume.
+        Held calls (sub-agents that parked, rate-limited calls) park the run and
+        stay APPROVED to run again on resume: a child continues from its log, a
+        refused call is made again. A wait in the same step is refused.
+        Otherwise a wait: the first one parks the run (the rest are refused), and
+        its call stays APPROVED until :meth:`_settle_parked` gives it an
+        observation. Returns the actions held for the resume.
         """
         limited = [(a, p) for a, p in waits if p.reason == "rate_limited"]
-        if limited and len(limited) == len(waits):
-            state.parked = {
-                "reason": "rate_limited",
-                "until": max(p.until for _, p in limited),
-                "note": limited[0][1].note,
-                "actions": [self._index_of(state, a) for a, _ in limited],
-            }
-            return [a for a, _ in limited]
-        for action, park in limited:  # a wait wins; these get their error
-            await land(action, f"Tool error ({action.tool}): {park.note}")
+        held = [
+            {"action": self._index_of(state, a), "reason": "rate_limited", "until": p.until}
+            | {"note": p.note}
+            for a, p in limited
+        ] + [child_entry(self._index_of(state, a), c) for a, c in children]
+        if held and not self._parkable():  # can't happen: a child parks only if we can
+            for action, park in limited:
+                await land(action, f"Tool error ({action.tool}): {park.note}")
+            for action, child in children:
+                await land(action, f"Tool error ({action.tool}): sub-agent {child.agent_id} parked")
+            held = []
+            limited = []
         waits = [(a, p) for a, p in waits if p.reason != "rate_limited"]
+        if held:
+            for action, _park in waits:
+                await land(
+                    action,
+                    f"Tool error ({action.tool}): can't wait while other calls in this step are held",
+                )
+            state.parked = combine_held(held)
+            return [a for a, _ in limited] + [a for a, _ in children]
         waiting: ActionState | None = None
         for action, park in waits:
             if waiting is None and self._parkable():
@@ -1294,6 +1357,18 @@ class BaseAgent:
         # its own sub-agent id, which makes ``agent_id == parent_agent_id`` for
         # the immediate sub — useless to renderers that want indentation.
         tool._invoking_agent_id = self.config.agent_id
+        # Parks go up, wakes come down (harness/parking.py): the sub-agent parks
+        # into this run, and gets what woke this one, and the approval answers.
+        child = tool._agent
+        child._parent = self
+        child._wake = self._down_wake
+        child._decisions = self._decisions
+        if (
+            child._checkpoint_store is None
+            and self._parkable()
+            and supports_log(self._checkpoint_store)
+        ):
+            child._checkpoint_store = self._checkpoint_store  # so it can park and resume
 
     # ── OBSERVE ───────────────────────────────────────────────────────────────
 

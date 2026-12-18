@@ -1135,40 +1135,57 @@ records why, releases its lease, and ends its stream with a `PARKED` event.
 instead of an answer. Resuming is the ordinary resume from the step log, so
 nothing that finished runs again.
 
+**Parks go up, wakes come down.** Every run finishes, fails, or parks at its
+root: the run a caller started (`run_agent`, `dispatch`, `run_stream(goal)`, a
+background task). A sub-agent that parks parks its parent on that call; a plan
+task that parks parks the plan, once its other ready tasks finish. Only the
+root is listed in `parked()`, waking at the earliest time below it, on any event
+below it, and with every approval below it. `wake_due`, `signal`, `answer` and
+`pause` act on the root and reach the run that waits; one whose own time hasn't
+come parks again at once. A sub-agent with no checkpoint store uses its
+parent's, so it can park and resume.
+
+**Nothing to schedule.** By default the runtime does the waking itself:
+
+- **Short waits are held in place.** A park with a wake time within
+  `AgentRuntime(hold_parked_seconds=300)` (a rate limit's `Retry-After`, a
+  short wait) is waited on by the call that started the run, which then
+  continues to the answer: `run_agent` returns the result, a stream goes on
+  past `PARKED` and `RESUMED`. The run is parked meanwhile, so if the process
+  stops, another resumes it. A `signal` or `answer` in the same process reaches
+  the held call.
+- **Longer waits get a waker.** The runtime starts one when a run parks for
+  longer, or when its first run finds runs a stopped process left parked
+  (`auto_wake=True`). Results of runs it resumes go to
+  `AgentRuntime(on_done=lambda ckp_id, result: ...)`, since their caller was
+  told "parked". `await runtime.aclose()` stops it.
+- **Background tasks do the same** (`PersistentAgentConfig.background_hold_seconds`,
+  `background_auto_wake`), and pick up a stopped process's tasks on first use.
+
 **Pause.** `await runtime.pause(ckp_id)` from any process, or `agent.pause()`
 in process. The run parks after its current phase (a tool already running
 finishes first); `await runtime.resume_agent(ckp_id)` continues it.
 
 **Rate limits.** A model call or tool call that fails with a 429 / overloaded
-error (after the SDK's own retries) parks the run until the provider's
+error (after the SDK's own retries) parks until the provider's
 `Retry-After`, or `AgentConfig.rate_limit_backoff_seconds` (60) when it doesn't
 say. Waking it makes the same call again; in a parallel step, calls that already
 ran aren't repeated. The agent catches it, so no model client, tool or MCP
 server needs a wrapper. It covers the model API, APIs a tool calls, and a remote
 MCP server's HTTP transport. An MCP tool that reports a failure as an error
 *result* (`isError`) still goes to the model, since there's no status to read.
-`AgentConfig(park_on_rate_limit=False)` restores the old behaviour. A nested run
-(a sub-agent called inline) can't park, so there it fails as before; a
-background task's sub-agent parks, and `/tasks` shows it.
+`AgentConfig(park_on_rate_limit=False)` restores the old behaviour. In a
+sub-agent or a plan task it parks the root, as above.
 
 Anything else the agent calls can park the run too, by raising
 `ParkRun(until=..., event=..., reason=...)`: for example, a model client that
 stops at a spend cap or outside business hours.
 
-**Waking parked runs.** Nothing resumes a run by itself; something calls
-`wake_due()`. Run the waker once per worker:
-
-```python
-waker = asyncio.create_task(runtime.run_waker(interval=15))
-```
-
-It resumes each run as its time comes, each as its own task. Whoever started
-a run was told it parked and has moved on, so pass `on_done(ckp_id, result)`
-to deliver the result once it finishes (a webhook, a row, a queue). It's safe on
-several workers, because a run's lease lets only one of them resume it, and
-`drain()` stops it. Without a long-lived worker, call `await runtime.wake_due()`
-from cron. Each chat turn wakes its own session's due background tasks;
-`app.wake_background_tasks()` on a schedule wakes those in other sessions.
+**Waking by hand.** With `auto_wake=False`, run the waker yourself
+(`asyncio.create_task(runtime.run_waker(on_done=...))`), or call
+`await runtime.wake_due()` from cron. The waker resumes each run as its time
+comes, each as its own task; it's safe on several workers, because a run's
+lease lets only one of them resume it, and `drain()` stops it.
 
 **Drain on shutdown.** `runtime.running()` lists the agent runs this runtime is
 driving; `await runtime.drain(timeout=30)` pauses them all and returns once
@@ -1212,11 +1229,11 @@ The wait call returns the signal's payload, or that the time came.
 
 **Where it works.** Pausing from outside, `parked`, `signal` and `wake_due`
 need a store that indexes parked runs: `FileCheckpointStore` or
-`PostgresCheckpointStore` (Redis doesn't). Only a top-level run parks: inside
-a sub-agent or an orchestrated task, a deferred approval is a rejection (the
-gate fails closed) and a wait is a tool error. `PersistentAgent` chat turns
-don't park, and approvals there block as before; background tasks do (below).
-`purge` keeps parked runs however old.
+`PostgresCheckpointStore` (Redis doesn't). A run parks only if every run above
+it can: with no checkpoint store, or under a `PersistentAgent` chat turn (which
+doesn't park; approvals there block as before), a deferred approval is a
+rejection (the gate fails closed) and a wait or rate limit is an error.
+Background tasks park (below). `purge` keeps parked runs however old.
 
 ### Background tasks that outlive the process
 
@@ -1235,8 +1252,8 @@ its task can also park and survive a restart:
 ```python
 await app.answer_background_task(session_id, task_id, approval_id, approved=True)
 await app.signal_background_tasks("payment_received", {"order": 42})
-await app.wake_background_tasks()      # on a schedule
-await app.recover_background_tasks()   # when a worker starts
+await app.wake_background_tasks()      # done for you unless background_auto_wake=False
+await app.recover_background_tasks()   # done for you on first use
 ```
 
 - **Approved by the person in the chat.** By default

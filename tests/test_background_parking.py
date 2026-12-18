@@ -139,6 +139,8 @@ def worker(
     approvals="chat",
     limited: int = 0,
     retry: str = "600",
+    hold: float = 0.0,
+    auto_wake: bool = False,
 ):
     """A PersistentAgent over the shared stores: one process. ``limited``: the
     model refuses that many calls with a rate limit, asking for ``retry`` seconds."""
@@ -198,7 +200,12 @@ def worker(
         session_store=make_sessions(),
         memory=memory,
         llm=llm,
-        config=PersistentAgentConfig(background_approvals=approvals),
+        config=PersistentAgentConfig(
+            background_approvals=approvals,
+            # Off unless a test is about them: these test the mechanics.
+            background_hold_seconds=hold,
+            background_auto_wake=auto_wake,
+        ),
     )
 
 
@@ -570,3 +577,24 @@ async def test_a_chat_turn_wakes_its_sessions_due_tasks(stores):
     [task] = [t for t in await app.list_background_tasks(other) if t.task_id == theirs.task_id]
     assert task.status == "parked"  # another session's: left for the schedule
     await app.cancel_background_task(other, theirs.task_id)  # Postgres is shared by tests
+
+
+async def test_a_short_rate_limit_resumes_the_task_by_itself(stores):
+    s, ledger = sid(), Ledger()
+    pay = {"action": "charge", "args": {"amount": 4}}
+    app = worker(stores, ledger, pay, limited=1, retry="0.05", hold=300)
+    started = await app.start_background_subagent(s, "helper", "pay 4")
+    done = await until(app, s, started.task_id, "done")  # nobody woke it
+    assert done.answer == "ok: charged 4" and ledger.charges == [4]
+
+
+async def test_a_longer_wait_is_resumed_by_the_waker(stores):
+    s, ledger = sid(), Ledger()
+    pay = {"action": "charge", "args": {"amount": 5}}
+    app = worker(stores, ledger, pay, limited=1, retry="0.2", hold=0, auto_wake=True)
+    try:
+        started = await app.start_background_subagent(s, "helper", "pay 5")
+        done = await until(app, s, started.task_id, "done")  # the waker, not a turn
+        assert done.answer == "ok: charged 5"
+    finally:
+        await app.aclose()
