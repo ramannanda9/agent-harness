@@ -851,9 +851,15 @@ class PersistentAgent:
         """Resume background tasks parked waiting for ``event``."""
         return await self._background.signal(event, payload)
 
-    async def wake_background_tasks(self, now: float | None = None) -> list[BackgroundTaskState]:
-        """Resume background tasks whose wait has come due. Call on a schedule."""
-        return await self._background.wake_due(now)
+    async def wake_background_tasks(
+        self, now: float | None = None, *, session_id: str | None = None
+    ) -> list[BackgroundTaskState]:
+        """Resume background tasks whose wait has come due: every session's, or one.
+
+        Each chat turn wakes its own session's; call this on a schedule to wake
+        tasks in sessions nobody is chatting in.
+        """
+        return await self._background.wake_due(now, session_id)
 
     async def recover_background_tasks(self) -> list[BackgroundTaskState]:
         """Resume background tasks a stopped process left running. Call at startup."""
@@ -919,6 +925,7 @@ class PersistentAgent:
         active_session_token = self._active_session_id.set(session_id)
         run_id = run_id or str(uuid.uuid4())
         try:
+            await self.wake_background_tasks(session_id=session_id)  # due waits, rate limits
             for pending in await self.pending_approvals(session_id):
                 yield BusEvent.approval_pending(
                     pending["agent_id"],

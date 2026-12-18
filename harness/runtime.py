@@ -12,11 +12,15 @@ import asyncio
 import logging
 import time
 import uuid
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from harness.utils import parse_llm_json
 from orchestrator.planner import Plan
+
+if TYPE_CHECKING:
+    from harness.events import BusEvent
 
 logger = logging.getLogger(__name__)
 
@@ -464,6 +468,7 @@ class AgentRuntime:
         self._checkpoint_store = checkpoint_store
         # Agent runs this runtime is driving right now, by ckp_id (drain / running).
         self._active: dict[str, Any] = {}
+        self._draining = False  # set by drain(): run_waker stops resuming runs
 
     def _attach_budget(self, guard: Any) -> None:
         """Wire the per-run budget guard into every distinct LLM instance.
@@ -621,7 +626,9 @@ class AgentRuntime:
 
     # ── Parked runs (harness/parking.py) ──────────────────────────────────────
 
-    async def _tracked(self, agent: Any, run_id: str, stream: Any):
+    async def _tracked(
+        self, agent: Any, run_id: str, stream: AsyncIterator[BusEvent]
+    ) -> AsyncIterator[BusEvent]:
         """Pass a run's events through, listed in ``running()`` while it goes."""
         key_of = getattr(agent, "_checkpoint_key", None)
         key = key_of(run_id) if callable(key_of) else f"{run_id}:{agent.config.agent_id}"
@@ -650,6 +657,7 @@ class AgentRuntime:
         the ckp_ids that were running; raises ``TimeoutError`` if they haven't
         all stopped within ``timeout`` seconds.
         """
+        self._draining = True
         keys = self.running()
         for key in keys:
             self._active[key].pause()
@@ -731,6 +739,44 @@ class AgentRuntime:
             if isinstance(e.get("until"), int | float) and e["until"] <= now
         ]
         return await self._wake_each(due, {"at": now})
+
+    async def run_waker(self, interval: float = 15.0) -> None:
+        """Resume parked runs as their time comes, until cancelled or drained.
+
+        Every ``interval`` seconds it looks for runs whose ``until`` has passed
+        (a wait, a rate limit's Retry-After) and resumes each as its own task,
+        so one long run doesn't hold up the rest. Start it once per worker::
+
+            waker = asyncio.create_task(runtime.run_waker())
+
+        Safe on several workers: a run one of them resumed is skipped by the
+        others (its lease). ``drain()`` stops it starting new resumes and pauses
+        the ones it started.
+        """
+        waking: dict[str, asyncio.Task[None]] = {}
+
+        async def wake(entry: dict[str, Any], now: float) -> None:
+            try:
+                await self._wake_each([entry], {"at": now})
+            except Exception:  # noqa: BLE001 - one run's failure must not stop the waker
+                logger.exception("waking parked run %s failed", entry.get("key"))
+            finally:
+                waking.pop(entry["key"], None)
+
+        while not self._draining:
+            now = time.time()
+            try:
+                due = await self._parking_store().parked(due_by=now)
+            except Exception:  # noqa: BLE001 - a store hiccup: try again next tick
+                logger.exception("listing parked runs failed")
+                due = []
+            for entry in due:
+                until, key = entry.get("until"), entry["key"]
+                if self._draining or key in waking or key in self._active:
+                    continue
+                if isinstance(until, int | float) and until <= now:
+                    waking[key] = asyncio.create_task(wake(entry, now))
+            await asyncio.sleep(interval)
 
     async def _wake_each(self, entries: list[dict], wake: dict | None) -> dict[str, dict]:
         from harness.runlog import RunInUse

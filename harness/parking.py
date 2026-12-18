@@ -6,7 +6,7 @@ it records why on its state (``RunState.parked``), releases its lease and ends i
 stream with a ``PARKED`` event. Nothing is lost: resuming a parked run is the
 ordinary resume from its step log.
 
-Three things park a run:
+Four things park a run:
 
 - **A pause.** ``runtime.pause(ckp_id)`` from any process that reaches the store,
   or ``agent.pause()`` in process. Checked after every phase, so a tool or
@@ -14,12 +14,18 @@ Three things park a run:
 - **A deferred approval.** An approver raises :class:`ApprovalDeferred` once it has
   sent the request somewhere (a ticket, a message, a web page). The worker is free
   until ``runtime.answer(...)`` brings the decision back.
+- **A rate limit.** A model call or tool call that fails with a 429 / overloaded
+  error (the model API, an API a tool calls, a remote MCP server's transport)
+  parks the run until the provider's ``Retry-After`` (or
+  ``AgentConfig.rate_limit_backoff_seconds``); ``runtime.wake_due()`` makes the
+  same call again. The agent catches it, so no client or tool needs a wrapper.
+  ``AgentConfig.park_on_rate_limit=False`` keeps the old behaviour.
 - **ParkRun, from anything the agent calls.** A tool raises :class:`ParkRun`
-  (``tools.builtin.wait.WaitTool`` lets the model do it), or the model client does
-  (``harness.llm.parking.ParkOnRateLimit`` turns a rate limit into one): resume at
-  a time (``runtime.wake_due()``) or when an event is signalled
-  (``runtime.signal(event, payload)``). From a tool, the call's observation is what
-  woke it; from the model client, the same model call is made again.
+  (``tools.builtin.wait.WaitTool`` lets the model do it), or the model client
+  does (a spend cap, business hours): resume at a time (``runtime.wake_due()``)
+  or when an event is signalled (``runtime.signal(event, payload)``). From a
+  tool, the call's observation is what woke it; from the model client, the same
+  model call is made again.
 
 Stores that can park keep an index of parked runs and of pause requests, so a run
 can be found and woken without reading every log. ``FileCheckpointStore`` and
@@ -74,6 +80,8 @@ def rate_limited(exc: BaseException) -> bool:
     """Whether a model call failed because the provider is rate limiting or
     overloaded (HTTP 429 / 529, or the SDKs' RateLimitError / OverloadedError)."""
     status = getattr(exc, "status_code", None)
+    if status is None:  # httpx.HTTPStatusError and the like keep it on the response
+        status = getattr(getattr(exc, "response", None), "status_code", None)
     if status in (429, 529):
         return True
     name = type(exc).__name__
@@ -99,6 +107,16 @@ def retry_after(exc: BaseException) -> float | None:
             return max(when.timestamp() - time.time(), 0.0)
     except (TypeError, ValueError, AttributeError):
         return None
+
+
+def park_for(exc: BaseException, backoff_seconds: float) -> ParkRun:
+    """The ParkRun for a rate limit: until the provider's Retry-After, or the backoff."""
+    delay = retry_after(exc)
+    return ParkRun(
+        until=time.time() + (backoff_seconds if delay is None else delay),
+        note=str(exc)[:300],
+        reason="rate_limited",
+    )
 
 
 def supports_parking(store: Any) -> bool:

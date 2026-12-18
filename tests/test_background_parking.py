@@ -138,13 +138,13 @@ def worker(
     ckp=True,
     approvals="chat",
     limited: int = 0,
+    retry: str = "600",
 ):
     """A PersistentAgent over the shared stores: one process. ``limited``: the
-    model refuses that many calls with a rate limit (behind ParkOnRateLimit)."""
+    model refuses that many calls with a rate limit, asking for ``retry`` seconds."""
     make_sessions, make_ckp = stores
     llm = ScriptedLLM({"helper": helper_script(*actions)})
     if limited:
-        from harness.llm.parking import ParkOnRateLimit
         from tests.test_park_on_rate_limit import RateLimitError
 
         scripted, refusals = llm, [limited]
@@ -156,10 +156,10 @@ def worker(
                 )
                 if "helper" in text and refusals[0] > 0:
                     refusals[0] -= 1
-                    raise RateLimitError({"retry-after": "600"})
+                    raise RateLimitError({"retry-after": retry})
                 return await scripted.complete(system, messages, **kwargs)
 
-        llm = ParkOnRateLimit(Limited())
+        llm = Limited()
     memory = MemoryManager(
         semantic_store=InMemorySemanticStore(), episodic_store=InMemoryEpisodicStore(), llm=llm
     )
@@ -554,3 +554,19 @@ async def test_a_rate_limited_task_parks_and_wakes(stores):
     assert await app.wake_background_tasks() == []  # retry-after not passed yet
     await app.wake_background_tasks(now=time.time() + 601)
     assert (await until(app, s, task.task_id, "done")).answer == "ok: charged 2"
+
+
+async def test_a_chat_turn_wakes_its_sessions_due_tasks(stores):
+    s, other, ledger = sid(), sid(), Ledger()
+    pay = {"action": "charge", "args": {"amount": 3}}
+    app = worker(stores, ledger, pay, pay, limited=2, retry="0")
+    mine = await app.start_background_subagent(s, "helper", "pay 3")
+    await until(app, s, mine.task_id, "parked")
+    theirs = await app.start_background_subagent(other, "helper", "pay 3")
+    await until(app, other, theirs.task_id, "parked")
+
+    [e async for e in app.chat("anything new?", session_id=s)]
+    assert (await until(app, s, mine.task_id, "done")).answer == "ok: charged 3"
+    [task] = [t for t in await app.list_background_tasks(other) if t.task_id == theirs.task_id]
+    assert task.status == "parked"  # another session's: left for the schedule
+    await app.cancel_background_task(other, theirs.task_id)  # Postgres is shared by tests

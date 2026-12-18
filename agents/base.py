@@ -42,7 +42,7 @@ from typing import Any
 from harness.checkpoint import _ResumeHint
 from harness.events import BusEvent, EventType
 from harness.llm.reasoning import ReasoningEffort, validate_reasoning_effort
-from harness.parking import ApprovalDeferred, ParkRun, supports_parking
+from harness.parking import ApprovalDeferred, ParkRun, park_for, rate_limited, supports_parking
 from harness.runlog import RunLog, supports_log
 from harness.runstate import ActionState, ActionStatus, ErrorKind, Phase, RunState
 from harness.skills import Skill
@@ -126,6 +126,13 @@ class AgentConfig:
     # Keep a finished run's log instead of deleting it, so it can be listed
     # and forked (AgentRuntime.history / fork).
     keep_history: bool = False
+    # A model or tool call that fails with a rate limit (429 / overloaded, after
+    # the SDK's own retries) parks the run until the provider's Retry-After, or
+    # this backoff; runtime.wake_due makes the same call again. Top-level runs
+    # with a run log only; elsewhere, and with this off, a rate-limited model
+    # call fails the run and a tool's error goes to the model, as before.
+    park_on_rate_limit: bool = True
+    rate_limit_backoff_seconds: float = 60.0
     # Cache tool results within a single run, keyed by (tool_name, args).
     # Opt-in because not every tool is idempotent — a tool may also veto
     # caching for itself by exposing ``cacheable = False`` on its instance.
@@ -717,6 +724,14 @@ class BaseAgent:
         the signalled event's payload, or that the time came (or didn't)."""
         parked = state.parked or {}
         state.parked = None
+        if parked.get("reason") == "rate_limited":
+            # Rate-limited calls run again. They were refused, not started, so
+            # they don't count as attempts (which would ask on_resume about them).
+            for index in parked.get("actions") or []:
+                if isinstance(index, int) and 0 <= index < len(state.actions):
+                    action = state.actions[index]
+                    action.attempts = max(action.attempts - 1, 0)
+            return
         if parked.get("reason") != "wait":
             return  # a pause continues as it was; an approval is asked or answered
         index = parked.get("action")
@@ -836,9 +851,16 @@ class BaseAgent:
 
         if response is None:
             park = self._last_think_exc
+            if (
+                park is not None
+                and self.config.park_on_rate_limit
+                and rate_limited(park)
+                and self._parkable()
+            ):
+                park = park_for(park, self.config.rate_limit_backoff_seconds)
             if isinstance(park, ParkRun) and self._parkable():
-                # The model client asked to park (harness/llm/parking.py). Parked
-                # at THINK: resuming makes the same model call again.
+                # A rate-limited model call, or a client that raised ParkRun.
+                # Parked at THINK: resuming makes the same model call again.
                 state.parked = {
                     "reason": park.reason,
                     "until": park.until,
@@ -1139,17 +1161,32 @@ class BaseAgent:
         elif plain_tasks:
             await asyncio.gather(*plain_tasks)
 
-        waiting = await self._park_on_wait(state, waits, land)
+        held = await self._park_on_wait(state, waits, land)
         for action in actions:
-            if action is not waiting:
+            if not any(action is h for h in held):
                 action.status = ActionStatus.EXECUTED
 
-    async def _park_on_wait(self, state: RunState, waits: list, land: Any) -> ActionState | None:
-        """Turn the first wait a tool asked for into a park; refuse the rest.
+    async def _park_on_wait(self, state: RunState, waits: list, land: Any) -> list[ActionState]:
+        """Turn what tools asked for into a park.
 
-        Returns the action the run is waiting on, which stays APPROVED until
-        the run resumes and :meth:`_settle_parked` gives it an observation.
+        A wait: the first one parks the run (the rest are refused), and its call
+        stays APPROVED until :meth:`_settle_parked` gives it an observation.
+        Rate-limited calls, with no wait among them: the run parks until the
+        latest Retry-After, and every one of them stays APPROVED to run again.
+        Returns the actions held for the resume.
         """
+        limited = [(a, p) for a, p in waits if p.reason == "rate_limited"]
+        if limited and len(limited) == len(waits):
+            state.parked = {
+                "reason": "rate_limited",
+                "until": max(p.until for _, p in limited),
+                "note": limited[0][1].note,
+                "actions": [self._index_of(state, a) for a, _ in limited],
+            }
+            return [a for a, _ in limited]
+        for action, park in limited:  # a wait wins; these get their error
+            await land(action, f"Tool error ({action.tool}): {park.note}")
+        waits = [(a, p) for a, p in waits if p.reason != "rate_limited"]
         waiting: ActionState | None = None
         for action, park in waits:
             if waiting is None and self._parkable():
@@ -1159,13 +1196,17 @@ class BaseAgent:
                     "until": park.until,
                     "event": park.event,
                     "note": park.note,
-                    "action": next(i for i, a in enumerate(state.actions) if a is action),
+                    "action": self._index_of(state, action),
                 }
             elif waiting is None:
                 await land(action, f"Tool error ({action.tool}): this run can't wait here")
             else:
                 await land(action, f"Tool error ({action.tool}): one wait per step")
-        return waiting
+        return [waiting] if waiting is not None else []
+
+    @staticmethod
+    def _index_of(state: RunState, action: ActionState) -> int:
+        return next(i for i, a in enumerate(state.actions) if a is action)
 
     def _call_key(self, state: RunState, action: ActionState) -> str:
         """The same key every time this call is attempted, across resumes."""
@@ -1605,6 +1646,9 @@ class BaseAgent:
         except ParkRun:
             raise  # not a failure: the run parks (harness.parking)
         except Exception as e:
+            if self.config.park_on_rate_limit and rate_limited(e) and self._parkable():
+                # Refused, so it didn't run: park, and make the call again on wake.
+                raise park_for(e, self.config.rate_limit_backoff_seconds) from e
             logger.error("Tool %s failed: %s", name, e)
             return f"Tool error ({name}): {e}"
 

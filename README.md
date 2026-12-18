@@ -1139,23 +1139,34 @@ nothing that finished runs again.
 in process. The run parks after its current phase (a tool already running
 finishes first); `await runtime.resume_agent(ckp_id)` continues it.
 
-**Rate limits.** Wrap the model in `ParkOnRateLimit` and a rate-limited call
-(429 / overloaded, after the SDK's own retries) parks the run until the
-provider's `Retry-After` (or `backoff_seconds`) instead of failing it;
-`wake_due()` makes the same call again. Put it outside `FallbackLLM` to park
-only once every fallback is limited:
+**Rate limits.** A model call or tool call that fails with a 429 / overloaded
+error (after the SDK's own retries) parks the run until the provider's
+`Retry-After`, or `AgentConfig.rate_limit_backoff_seconds` (60) when it doesn't
+say. Waking it makes the same call again; in a parallel step, calls that already
+ran aren't repeated. The agent catches it, so no model client, tool or MCP
+server needs a wrapper. It covers the model API, APIs a tool calls, and a remote
+MCP server's HTTP transport. An MCP tool that reports a failure as an error
+*result* (`isError`) still goes to the model, since there's no status to read.
+`AgentConfig(park_on_rate_limit=False)` restores the old behaviour. A nested run
+(a sub-agent called inline) can't park, so there it fails as before; a
+background task's sub-agent parks, and `/tasks` shows it.
+
+Anything else the agent calls can park the run too, by raising
+`ParkRun(until=..., event=..., reason=...)`: for example, a model client that
+stops at a spend cap or outside business hours.
+
+**Waking parked runs.** Nothing resumes a run by itself; something calls
+`wake_due()`. Run the waker once per worker:
 
 ```python
-from harness.llm.parking import ParkOnRateLimit
-
-llm = ParkOnRateLimit(FallbackLLM([primary, backup]), backoff_seconds=60)
+waker = asyncio.create_task(runtime.run_waker(interval=15))
 ```
 
-The model client and tools park the same way: anything the agent calls can
-raise `ParkRun(until=..., event=..., reason=...)`. A wrapper that parks on a
-spend cap, outside business hours or during an outage needs nothing else. A
-nested run (a sub-agent called inline) can't park, so there the call fails as
-before; a background task's sub-agent parks, and `/tasks` shows it.
+It resumes each run as its time comes, each as its own task. It's safe on
+several workers, because a run's lease lets only one of them resume it, and
+`drain()` stops it. Without a long-lived worker, call `await runtime.wake_due()`
+from cron. Each chat turn wakes its own session's due background tasks;
+`app.wake_background_tasks()` on a schedule wakes those in other sessions.
 
 **Drain on shutdown.** `runtime.running()` lists the agent runs this runtime is
 driving; `await runtime.drain(timeout=30)` pauses them all and returns once

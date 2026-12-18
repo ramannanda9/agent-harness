@@ -246,15 +246,18 @@ class BackgroundTaskManager:
         ]
         return [await self._resume(t, wake={"event": event, "payload": payload}) for t in waiting]
 
-    async def wake_due(self, now: float | None = None) -> list[BackgroundTaskState]:
-        """Resume every parked task whose wait has come due."""
+    async def wake_due(
+        self, now: float | None = None, session_id: str | None = None
+    ) -> list[BackgroundTaskState]:
+        """Resume every parked task whose wait has come due (in one session, if given)."""
         now = time.time() if now is None else now
 
         def due(t: BackgroundTaskState) -> bool:
             until = (t.parked or {}).get("until")
             return t.status == "parked" and isinstance(until, int | float) and until <= now
 
-        return [await self._resume(t, wake={"at": now}) for t in await self._all() if due(t)]
+        tasks = await self._all() if session_id is None else await self.list(session_id)
+        return [await self._resume(t, wake={"at": now}) for t in tasks if due(t)]
 
     async def recover(self) -> list[BackgroundTaskState]:
         """Pick up tasks left running (or being cancelled) by a process that stopped.
