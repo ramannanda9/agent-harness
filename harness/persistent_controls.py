@@ -746,6 +746,8 @@ async def _format_background_tasks(app: PersistentAgent, session_id: str) -> str
             detail = f"confidence={task.confidence:.2f} steps={task.steps}"
         elif task.status == "running":
             detail = "running"
+        elif task.status == "parked":
+            detail = _parked_detail(task.parked or {})
         else:
             detail = task.error or task.status
         lines.append(
@@ -754,6 +756,16 @@ async def _format_background_tasks(app: PersistentAgent, session_id: str) -> str
         lines.append(f"    {task.instruction}")
     lines.append("use /tasks collect <task_id|all> to append completed results")
     return "\n".join(lines)
+
+
+def _parked_detail(parked: dict) -> str:
+    reason = parked.get("reason")
+    if reason == "approval":
+        approval = parked.get("approval") or {}
+        return f"waiting for approval of {approval.get('tool')} ({approval.get('approval_id')})"
+    if reason == "wait":
+        return f"waiting for {parked.get('event') or 'a time'}"
+    return str(reason or "parked")
 
 
 def _session_arg(command: str, message: str) -> str:

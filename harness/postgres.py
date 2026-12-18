@@ -94,6 +94,13 @@ CREATE TABLE IF NOT EXISTS ah_session_messages (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ah_session_messages_session ON ah_session_messages (session_id, id);
+CREATE TABLE IF NOT EXISTS ah_background_tasks (
+    task_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    data TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS ah_background_tasks_session ON ah_background_tasks (session_id);
 """
 
 # Any constant works: it only keeps two processes from creating the tables at
@@ -475,8 +482,39 @@ class PostgresSessionStore(_Postgres):
 
     async def delete(self, session_id: str) -> bool:
         async with self._tx() as conn:
+            await conn.execute(
+                "DELETE FROM ah_background_tasks WHERE session_id = %s", (session_id,)
+            )
             cur = await conn.execute("DELETE FROM ah_sessions WHERE session_id = %s", (session_id,))
             return cur.rowcount > 0
+
+    # Background task records (harness/background_tasks.py).
+    async def save_background_task(self, task: dict[str, Any]) -> None:
+        async with self._tx() as conn:
+            await conn.execute(
+                """
+                INSERT INTO ah_background_tasks (task_id, session_id, data, updated_at)
+                VALUES (%s, %s, %s, now())
+                ON CONFLICT (task_id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()
+                """,
+                (task["task_id"], task["session_id"], _dumps(task)),
+            )
+
+    async def load_background_task(self, task_id: str) -> dict[str, Any] | None:
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                "SELECT data FROM ah_background_tasks WHERE task_id = %s", (task_id,)
+            )
+            row = await cur.fetchone()
+        return json.loads(row[0]) if row else None
+
+    async def list_background_tasks(self, session_id: str | None = None) -> list[dict[str, Any]]:
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                "SELECT data FROM ah_background_tasks WHERE %s::text IS NULL OR session_id = %s",
+                (session_id, session_id),
+            )
+            return [json.loads(r[0]) for r in await cur.fetchall()]
 
     async def set_plan_mode(self, session_id: str, enabled: bool) -> SessionState:
         return await self._change(session_id, "plan_mode_enabled = %s", (bool(enabled),))

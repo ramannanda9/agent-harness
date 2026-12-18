@@ -1121,9 +1121,10 @@ and runs: ids are global and `list_sessions()` returns them all. To keep
 tenants apart, give each its own schema (a pool per tenant, with
 `?options=-csearch_path%3Dtenant_42`) or its own database.
 
-**What stays on one machine.** Background sub-agent tasks (`/tasks`) are still
-held in the process that started them, and memory (semantic, episodic) uses its
-own stores: `RedisSemanticStore` is the shared option there.
+**What stays on one machine.** Memory (semantic, episodic) uses its own
+stores: `RedisSemanticStore` is the shared option there. Background tasks are
+kept in the session store (see [Background tasks that outlive the
+process](#background-tasks-that-outlive-the-process)).
 
 ## Parked runs: pause, approvals that free the worker, waits
 
@@ -1174,8 +1175,38 @@ need a store that indexes parked runs: `FileCheckpointStore` or
 `PostgresCheckpointStore` (Redis doesn't). Only a top-level run parks: inside
 a sub-agent or an orchestrated task, a deferred approval is a rejection (the
 gate fails closed) and a wait is a tool error. `PersistentAgent` chat turns
-don't park, and approvals there block as before. `purge` keeps parked runs
-however old.
+don't park, and approvals there block as before; background tasks do (below).
+`purge` keeps parked runs however old.
+
+### Background tasks that outlive the process
+
+A `PersistentAgent` background task (`background_delegate_<agent>`,
+`/background`) runs its sub-agent on its own copy while the chat carries on.
+Its record — status, answer, the sub-agent's run key, why it's parked — is kept
+in the session store: `InMemorySessionStore`, `SQLiteSessionStore` and
+`PostgresSessionStore` all keep them, so any worker on the same store can list,
+check, collect or cancel a task. (A custom store without
+`save_background_task` / `load_background_task` / `list_background_tasks` keeps
+them in the process, as before.)
+
+When the sub-agent has a checkpoint store that keeps a log (file or Postgres),
+its task can also park and survive a restart:
+
+```python
+await app.answer_background_task(session_id, task_id, approval_id, approved=True)
+await app.signal_background_tasks("payment_received", {"order": 42})
+await app.wake_background_tasks()      # on a schedule
+await app.recover_background_tasks()   # when a worker starts
+```
+
+- **Parked.** A deferred approval, a wait or a pause parks the task:
+  `/tasks` shows it as `parked` with what it waits for. The calls above resume
+  it, and its result is collected as usual.
+- **Recovered.** `recover_background_tasks` resumes tasks still marked running
+  whose process stopped, from the sub-agent's run log. A task a live worker is
+  still driving is left alone: its lease refuses the resume.
+- **Cancelled anywhere.** A parked task is cancelled at once; one running in
+  another process is asked to pause and is cancelled at its next step.
 
 ## Console rendering
 

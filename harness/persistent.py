@@ -109,6 +109,22 @@ class InMemorySessionStore:
 
     def __init__(self) -> None:
         self._sessions: dict[str, SessionState] = {}
+        self._tasks: dict[str, dict[str, Any]] = {}
+
+    # Background task records (harness/background_tasks.py).
+    async def save_background_task(self, task: dict[str, Any]) -> None:
+        self._tasks[task["task_id"]] = json.loads(json.dumps(task, default=str))
+
+    async def load_background_task(self, task_id: str) -> dict[str, Any] | None:
+        task = self._tasks.get(task_id)
+        return json.loads(json.dumps(task)) if task else None
+
+    async def list_background_tasks(self, session_id: str | None = None) -> list[dict[str, Any]]:
+        return [
+            json.loads(json.dumps(t))
+            for t in self._tasks.values()
+            if session_id is None or t["session_id"] == session_id
+        ]
 
     async def load(self, session_id: str) -> SessionState:
         state = self._sessions.get(session_id)
@@ -198,6 +214,8 @@ class InMemorySessionStore:
         return _copy_state(state)
 
     async def delete(self, session_id: str) -> bool:
+        for task_id in [k for k, t in self._tasks.items() if t["session_id"] == session_id]:
+            del self._tasks[task_id]
         return self._sessions.pop(session_id, None) is not None
 
     async def set_plan_mode(self, session_id: str, enabled: bool) -> SessionState:
@@ -403,8 +421,38 @@ class SQLiteSessionStore:
             if existing is None:
                 return False
             conn.execute("DELETE FROM session_messages WHERE session_id = ?", (session_id,))
+            conn.execute("DELETE FROM background_tasks WHERE session_id = ?", (session_id,))
             conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
             return True
+
+    # Background task records (harness/background_tasks.py).
+    async def save_background_task(self, task: dict[str, Any]) -> None:
+        self._ensure_schema()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO background_tasks(task_id, session_id, data_json) VALUES (?, ?, ?)
+                ON CONFLICT(task_id) DO UPDATE SET data_json = excluded.data_json
+                """,
+                (task["task_id"], task["session_id"], json.dumps(task, default=str)),
+            )
+
+    async def load_background_task(self, task_id: str) -> dict[str, Any] | None:
+        self._ensure_schema()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT data_json FROM background_tasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            return json.loads(row["data_json"]) if row else None
+
+    async def list_background_tasks(self, session_id: str | None = None) -> list[dict[str, Any]]:
+        self._ensure_schema()
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT data_json FROM background_tasks WHERE ? IS NULL OR session_id = ?",
+                (session_id, session_id),
+            ).fetchall()
+            return [json.loads(row["data_json"]) for row in rows]
 
     async def set_plan_mode(self, session_id: str, enabled: bool) -> SessionState:
         self._ensure_schema()
@@ -502,6 +550,15 @@ class SQLiteSessionStore:
                 """
                 CREATE INDEX IF NOT EXISTS idx_session_messages_session_id
                 ON session_messages(session_id, id)
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS background_tasks (
+                    task_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    data_json TEXT NOT NULL
+                )
                 """
             )
         self._ready = True
@@ -634,9 +691,9 @@ class PersistentAgent:
         default_model: str | None = None,
     ) -> None:
         self._coordinator = coordinator
-        # A chat turn has to finish to be written to the session, and nothing
-        # resumes a parked background task yet, so no agent here parks
-        # (harness/parking.py): approvals block, as before.
+        # A chat turn has to finish to be written to the session, so no agent
+        # here parks in a turn (harness/parking.py): approvals block, as before.
+        # Background tasks run on their own copies, which may (background_tasks.py).
         for agent in iter_agents(coordinator):
             if hasattr(agent, "_can_park"):
                 agent._can_park = False
@@ -735,7 +792,7 @@ class PersistentAgent:
     async def list_background_tasks(
         self, session_id: str | None = None
     ) -> list[BackgroundTaskState]:
-        """Return process-local background tasks, newest first."""
+        """Return background tasks, newest first."""
         return await self._background.list(session_id)
 
     async def collect_background_task(
@@ -746,12 +803,40 @@ class PersistentAgent:
         """Append a finished background task result to the session transcript."""
         return await self._background.collect(session_id, task_id)
 
+    async def answer_background_task(
+        self,
+        session_id: str,
+        task_id: str,
+        approval_id: str,
+        *,
+        approved: bool,
+        correction: str | None = None,
+    ) -> BackgroundTaskState:
+        """Answer the deferred approval a parked background task waits for; it resumes."""
+        return await self._background.answer(
+            session_id, task_id, approval_id, approved=approved, correction=correction
+        )
+
+    async def signal_background_tasks(
+        self, event: str, payload: Any = None
+    ) -> list[BackgroundTaskState]:
+        """Resume background tasks parked waiting for ``event``."""
+        return await self._background.signal(event, payload)
+
+    async def wake_background_tasks(self, now: float | None = None) -> list[BackgroundTaskState]:
+        """Resume background tasks whose wait has come due. Call on a schedule."""
+        return await self._background.wake_due(now)
+
+    async def recover_background_tasks(self) -> list[BackgroundTaskState]:
+        """Resume background tasks a stopped process left running. Call at startup."""
+        return await self._background.recover()
+
     async def cancel_background_task(
         self,
         session_id: str,
         task_id: str,
     ) -> BackgroundTaskState:
-        """Cancel a running process-local background task."""
+        """Cancel a running or parked background task, here or in another process."""
         return await self._background.cancel(session_id, task_id)
 
     def available_models(self) -> list[str]:
