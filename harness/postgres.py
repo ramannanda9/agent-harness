@@ -33,8 +33,8 @@ from typing import Any
 from harness.persistent import SessionMessage, SessionState, _now
 from harness.runlog import RunInUse, fold
 
-# Bump when a table changes; _ensure_schema refuses a database a newer
-# version of the harness has already migrated.
+# Bump when a table changes incompatibly; _ensure_schema refuses a database a
+# newer version of the harness has already migrated. New tables don't need it.
 SCHEMA_VERSION = 1
 
 _SCHEMA = """
@@ -57,6 +57,19 @@ CREATE TABLE IF NOT EXISTS ah_leases (
     key TEXT PRIMARY KEY,
     owner TEXT NOT NULL,
     expires_at TIMESTAMPTZ NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ah_parked (
+    key TEXT PRIMARY KEY,
+    info TEXT NOT NULL,
+    until DOUBLE PRECISION,
+    event TEXT,
+    at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS ah_parked_until ON ah_parked (until) WHERE until IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ah_parked_event ON ah_parked (event) WHERE event IS NOT NULL;
+CREATE TABLE IF NOT EXISTS ah_pause_requests (
+    key TEXT PRIMARY KEY,
+    at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS ah_sessions (
     session_id TEXT PRIMARY KEY,
@@ -210,8 +223,60 @@ class PostgresCheckpointStore(_Postgres):
 
     async def delete(self, run_id: str) -> None:
         async with self._tx() as conn:
-            await conn.execute("DELETE FROM ah_checkpoints WHERE key = %s", (run_id,))
-            await conn.execute("DELETE FROM ah_run_log WHERE key = %s", (run_id,))
+            for table in ("ah_checkpoints", "ah_run_log", "ah_parked", "ah_pause_requests"):
+                await conn.execute(f"DELETE FROM {table} WHERE key = %s", (run_id,))
+
+    # ── Parked runs (harness/parking.py) ──────────────────────────────────────
+
+    async def park(self, run_id: str, info: dict) -> None:
+        """Index a parked run (and drop any pause request: it's been honoured)."""
+        until = info.get("until")
+        async with self._tx() as conn:
+            await conn.execute(
+                """
+                INSERT INTO ah_parked (key, info, until, event, at) VALUES (%s, %s, %s, %s, now())
+                ON CONFLICT (key) DO UPDATE SET info = EXCLUDED.info, until = EXCLUDED.until,
+                    event = EXCLUDED.event, at = now()
+                """,
+                (
+                    run_id,
+                    _dumps(info),
+                    float(until) if isinstance(until, int | float) else None,
+                    info.get("event"),
+                ),
+            )
+            await conn.execute("DELETE FROM ah_pause_requests WHERE key = %s", (run_id,))
+
+    async def unpark(self, run_id: str) -> None:
+        async with self._tx() as conn:
+            await conn.execute("DELETE FROM ah_parked WHERE key = %s", (run_id,))
+            await conn.execute("DELETE FROM ah_pause_requests WHERE key = %s", (run_id,))
+
+    async def parked(self, *, due_by: float | None = None, event: str | None = None) -> list[dict]:
+        """Parked runs, oldest first: all, or those due by a time or waiting for an event."""
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                SELECT key, info, extract(epoch FROM at) FROM ah_parked
+                WHERE (%s::float8 IS NULL AND %s::text IS NULL)
+                   OR until <= %s::float8 OR event = %s::text
+                ORDER BY at
+                """,
+                (due_by, event, due_by, event),
+            )
+            rows = await cur.fetchall()
+        return [{**json.loads(info), "key": key, "at": float(at)} for key, info, at in rows]
+
+    async def request_pause(self, run_id: str) -> None:
+        async with self._tx() as conn:
+            await conn.execute(
+                "INSERT INTO ah_pause_requests (key) VALUES (%s) ON CONFLICT DO NOTHING", (run_id,)
+            )
+
+    async def pause_requested(self, run_id: str) -> bool:
+        async with self._tx() as conn:
+            cur = await conn.execute("SELECT 1 FROM ah_pause_requests WHERE key = %s", (run_id,))
+            return await cur.fetchone() is not None
 
     @contextlib.asynccontextmanager
     async def lease(self, run_id: str) -> AsyncIterator[None]:
@@ -265,18 +330,25 @@ class PostgresCheckpointStore(_Postgres):
                 )
 
     async def purge(self, days: float = 7) -> int:
-        """Delete snapshots and logs untouched for ``days``. Returns rows removed."""
+        """Delete snapshots and logs untouched for ``days``. Returns rows removed.
+
+        A parked run is kept however old: it's waiting, not abandoned.
+        """
         async with self._tx() as conn:
             gone = 0
             for sql in (
-                "DELETE FROM ah_checkpoints WHERE updated_at < now() - %s * interval '1 day'",
+                """
+                DELETE FROM ah_checkpoints WHERE updated_at < now() - %s * interval '1 day'
+                    AND key NOT IN (SELECT key FROM ah_parked)
+                """,
                 """
                 DELETE FROM ah_run_log WHERE key IN (
                     SELECT key FROM ah_run_log GROUP BY key
                     HAVING max(created_at) < now() - %s * interval '1 day'
-                )
+                ) AND key NOT IN (SELECT key FROM ah_parked)
                 """,
                 "DELETE FROM ah_leases WHERE expires_at < now() - %s * interval '1 day'",
+                "DELETE FROM ah_pause_requests WHERE at < now() - %s * interval '1 day'",
             ):
                 gone += (await conn.execute(sql, (days,))).rowcount
             return gone

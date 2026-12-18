@@ -59,6 +59,8 @@ import sys
 from dataclasses import dataclass
 from typing import Any
 
+from harness.parking import ApprovalDeferred
+
 logger = logging.getLogger(__name__)
 
 _SEP = "─" * 60
@@ -444,8 +446,8 @@ async def ask_approver(approver: Any, req: ApprovalRequest, guard: Any) -> Appro
     guard.suspend()
     try:
         resp = await approver(req)
-    except asyncio.CancelledError:
-        raise
+    except (asyncio.CancelledError, ApprovalDeferred):
+        raise  # deferred: the run parks until the answer comes back (harness.parking)
     except Exception as exc:  # noqa: BLE001 — any failure to get an answer is a "no"
         logger.warning("approver failed for %s: %r; rejecting", req.tool, exc)
         return ApprovalResponse(approval_id=req.approval_id, approved=False)

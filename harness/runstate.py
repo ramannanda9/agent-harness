@@ -201,6 +201,9 @@ class RunState:
     result: dict[str, Any] | None = None
     error: str | None = None
     error_kind: ErrorKind | None = None
+    # Why the run stopped on purpose, and what resumes it (harness.parking).
+    # None while it runs; cleared when it resumes.
+    parked: dict[str, Any] | None = None
     kind: str = "agent"
     version: int = STATE_VERSION
 
@@ -225,6 +228,7 @@ class RunState:
             "result": self.result,
             "error": self.error,
             "error_kind": self.error_kind.value if self.error_kind else None,
+            "parked": self.parked,
         }
 
     @classmethod
@@ -243,6 +247,7 @@ class RunState:
             result=d.get("result"),
             error=d.get("error"),
             error_kind=ErrorKind(d["error_kind"]) if d.get("error_kind") else None,
+            parked=d.get("parked"),
             version=d.get("version", STATE_VERSION),
         )
 

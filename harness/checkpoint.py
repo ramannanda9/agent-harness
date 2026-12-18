@@ -18,6 +18,8 @@ Both share one interface so callers are backend-agnostic:
     read / write / delete — the latest state; ``write`` replaces it with a snapshot
     append / records      — a run's log of states (see harness/runlog.py)
     lease                 — hold a run exclusively while driving it
+    park / unpark / parked, request_pause / pause_requested
+                          — runs stopped on purpose, and asks to stop (harness/parking.py)
 
 A custom store needs only read / write / delete; without append / records the
 agent writes snapshots as before, and without lease nothing is locked.
@@ -89,6 +91,12 @@ class FileCheckpointStore:
     def _log_path(self, run_id: str) -> Path:
         return self._dir / f"{run_id}.log"
 
+    def _parked_path(self, run_id: str) -> Path:
+        return self._dir / f"{run_id}.parked"
+
+    def _pause_path(self, run_id: str) -> Path:
+        return self._dir / f"{run_id}.pause"
+
     async def write(self, run_id: str, data: dict) -> None:
         """Replace the stored state with a snapshot (and drop any log)."""
         path = self._path(run_id)
@@ -137,6 +145,40 @@ class FileCheckpointStore:
     async def delete(self, run_id: str) -> None:
         self._path(run_id).unlink(missing_ok=True)
         self._log_path(run_id).unlink(missing_ok=True)
+        await self.unpark(run_id)
+
+    # ── Parked runs (harness/parking.py) ──────────────────────────────────────
+
+    async def park(self, run_id: str, info: dict) -> None:
+        """Index a parked run (and drop any pause request: it's been honoured)."""
+        entry = {**info, "key": run_id, "at": time.time()}
+        path = self._parked_path(run_id)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(entry, default=str))
+        os.replace(tmp, path)
+        self._pause_path(run_id).unlink(missing_ok=True)
+
+    async def unpark(self, run_id: str) -> None:
+        self._parked_path(run_id).unlink(missing_ok=True)
+        self._pause_path(run_id).unlink(missing_ok=True)
+
+    async def parked(self, *, due_by: float | None = None, event: str | None = None) -> list[dict]:
+        """Parked runs, oldest first: all, or those due by a time or waiting for an event."""
+        out = []
+        for path in self._dir.glob("*.parked"):
+            try:
+                entry = json.loads(path.read_text())
+            except (OSError, json.JSONDecodeError):
+                continue  # unparked or being replaced as we read
+            if _matches(entry, due_by, event):
+                out.append(entry)
+        return sorted(out, key=lambda e: e.get("at", 0))
+
+    async def request_pause(self, run_id: str) -> None:
+        self._pause_path(run_id).touch()
+
+    async def pause_requested(self, run_id: str) -> bool:
+        return self._pause_path(run_id).exists()
 
     @contextlib.asynccontextmanager
     async def lease(self, run_id: str):
@@ -165,16 +207,32 @@ class FileCheckpointStore:
 
     @classmethod
     def purge_old(cls, days: int = 7, checkpoint_dir: str | Path | None = None) -> int:
-        """Delete checkpoint files older than `days`. Returns count removed."""
+        """Delete checkpoint files older than `days`. Returns count removed.
+
+        A parked run's files are kept however old: it's waiting, not abandoned.
+        """
         store = cls(checkpoint_dir)
         cutoff = time.time() - days * 86_400
+        parked = {p.name[: -len(".parked")] for p in store._dir.glob("*.parked")}
         removed = 0
-        for pattern in ("*.json", "*.log", "*.lock"):
+        for pattern in ("*.json", "*.log", "*.lock", "*.pause"):
             for p in store._dir.glob(pattern):
+                if p.stem in parked:
+                    continue
                 if p.stat().st_mtime < cutoff:
                     p.unlink()
                     removed += 1
         return removed
+
+
+def _matches(entry: dict, due_by: float | None, event: str | None) -> bool:
+    """Whether a parked run is due by ``due_by`` or waits for ``event`` (no filter: all)."""
+    if due_by is None and event is None:
+        return True
+    until = entry.get("until")
+    if due_by is not None and isinstance(until, int | float) and until <= due_by:
+        return True
+    return event is not None and entry.get("event") == event
 
 
 class RedisCheckpointStore:

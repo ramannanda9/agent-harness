@@ -197,3 +197,17 @@ def test_error_event_with_steps():
     e = BusEvent.error_event("a1", error="max steps", steps=10)
     assert e.error == "max steps"
     assert e.payload == {"steps": 10}
+
+
+def test_parked():
+    e = BusEvent.parked(
+        "payer", ckp_id="r1:payer", step=2, phase="act", parked={"reason": "wait", "event": "paid"}
+    )
+    assert e.type == EventType.PARKED
+    assert e.agent_id == "payer"
+    assert e.payload == {
+        "ckp_id": "r1:payer",
+        "step": 2,
+        "phase": "act",
+        "parked": {"reason": "wait", "event": "paid"},
+    }
