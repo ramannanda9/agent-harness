@@ -130,11 +130,36 @@ def helper_script(*actions: dict):
 
 
 def worker(
-    stores, ledger: Ledger, *actions: dict, approver=None, hitl=(), ckp=True, approvals="chat"
+    stores,
+    ledger: Ledger,
+    *actions: dict,
+    approver=None,
+    hitl=(),
+    ckp=True,
+    approvals="chat",
+    limited: int = 0,
 ):
-    """A PersistentAgent over the shared stores: one process."""
+    """A PersistentAgent over the shared stores: one process. ``limited``: the
+    model refuses that many calls with a rate limit (behind ParkOnRateLimit)."""
     make_sessions, make_ckp = stores
     llm = ScriptedLLM({"helper": helper_script(*actions)})
+    if limited:
+        from harness.llm.parking import ParkOnRateLimit
+        from tests.test_park_on_rate_limit import RateLimitError
+
+        scripted, refusals = llm, [limited]
+
+        class Limited:
+            async def complete(self, system, messages, **kwargs):
+                text = system or next(
+                    (str(m["content"]) for m in messages if m["role"] == "system"), ""
+                )
+                if "helper" in text and refusals[0] > 0:
+                    refusals[0] -= 1
+                    raise RateLimitError({"retry-after": "600"})
+                return await scripted.complete(system, messages, **kwargs)
+
+        llm = ParkOnRateLimit(Limited())
     memory = MemoryManager(
         semantic_store=InMemorySemanticStore(), episodic_store=InMemoryEpisodicStore(), llm=llm
     )
@@ -513,3 +538,19 @@ async def test_drain_parks_running_runs_for_another_worker(tmp_path):
 
     result = await runtime().resume_agent(key)  # the next worker
     assert result["answer"] == "ok: charged 1" and ledger.charges == [1] and ledger.calls == 1
+
+
+async def test_a_rate_limited_task_parks_and_wakes(stores):
+    from harness.persistent_controls import PersistentCommandHandler
+
+    s, ledger = sid(), Ledger()
+    app = worker(stores, ledger, {"action": "charge", "args": {"amount": 2}}, limited=1)
+    started = await app.start_background_subagent(s, "helper", "pay 2")
+    task = await until(app, s, started.task_id, "parked")
+    assert task.parked["reason"] == "rate_limited" and ledger.charges == []
+    listing = (await PersistentCommandHandler(app).handle("/tasks", session_id=s)).text
+    assert "rate limited" in listing
+
+    assert await app.wake_background_tasks() == []  # retry-after not passed yet
+    await app.wake_background_tasks(now=time.time() + 601)
+    assert (await until(app, s, task.task_id, "done")).answer == "ok: charged 2"

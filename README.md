@@ -1139,6 +1139,24 @@ nothing that finished runs again.
 in process. The run parks after its current phase (a tool already running
 finishes first); `await runtime.resume_agent(ckp_id)` continues it.
 
+**Rate limits.** Wrap the model in `ParkOnRateLimit` and a rate-limited call
+(429 / overloaded, after the SDK's own retries) parks the run until the
+provider's `Retry-After` (or `backoff_seconds`) instead of failing it;
+`wake_due()` makes the same call again. Put it outside `FallbackLLM` to park
+only once every fallback is limited:
+
+```python
+from harness.llm.parking import ParkOnRateLimit
+
+llm = ParkOnRateLimit(FallbackLLM([primary, backup]), backoff_seconds=60)
+```
+
+The model client and tools park the same way: anything the agent calls can
+raise `ParkRun(until=..., event=..., reason=...)`. A wrapper that parks on a
+spend cap, outside business hours or during an outage needs nothing else. A
+nested run (a sub-agent called inline) can't park, so there the call fails as
+before; a background task's sub-agent parks, and `/tasks` shows it.
+
 **Drain on shutdown.** `runtime.running()` lists the agent runs this runtime is
 driving; `await runtime.drain(timeout=30)` pauses them all and returns once
 they've parked, so a deploy or scale-down hands them to the next worker instead

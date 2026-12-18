@@ -233,6 +233,7 @@ class BaseAgent:
         self._working_memory: WorkingMemory | None = None
         self._task: str = ""
         self._last_think_error: str | None = None
+        self._last_think_exc: BaseException | None = None
         self._ckp_id: str = ""  # checkpoint key — unique per agent per run
         # The run's log, when the store keeps one (see harness/runlog.py);
         # None means snapshot-only persistence.
@@ -834,6 +835,17 @@ class BaseAgent:
             yield thought_event
 
         if response is None:
+            park = self._last_think_exc
+            if isinstance(park, ParkRun) and self._parkable():
+                # The model client asked to park (harness/llm/parking.py). Parked
+                # at THINK: resuming makes the same model call again.
+                state.parked = {
+                    "reason": park.reason,
+                    "until": park.until,
+                    "event": park.event,
+                    "note": park.note,
+                }
+                return
             yield self._fail(
                 state,
                 self._last_think_error or "LLM returned unparseable response",
@@ -1400,7 +1412,9 @@ class BaseAgent:
             logger.error("Agent %s think failed: %s", self.config.agent_id, e)
             response = None
             self._last_think_error = str(e)
+            self._last_think_exc = e
         else:
+            self._last_think_exc = None
             if response is not None:
                 self._last_think_error = None
 

@@ -14,9 +14,12 @@ Three things park a run:
 - **A deferred approval.** An approver raises :class:`ApprovalDeferred` once it has
   sent the request somewhere (a ticket, a message, a web page). The worker is free
   until ``runtime.answer(...)`` brings the decision back.
-- **A wait.** A tool raises :class:`ParkRun` (``tools.builtin.wait.WaitTool`` lets the
-  model do it): resume at a time (``runtime.wake_due()``) or when an event is
-  signalled (``runtime.signal(event, payload)``).
+- **ParkRun, from anything the agent calls.** A tool raises :class:`ParkRun`
+  (``tools.builtin.wait.WaitTool`` lets the model do it), or the model client does
+  (``harness.llm.parking.ParkOnRateLimit`` turns a rate limit into one): resume at
+  a time (``runtime.wake_due()``) or when an event is signalled
+  (``runtime.signal(event, payload)``). From a tool, the call's observation is what
+  woke it; from the model client, the same model call is made again.
 
 Stores that can park keep an index of parked runs and of pause requests, so a run
 can be found and woken without reading every log. ``FileCheckpointStore`` and
@@ -31,6 +34,8 @@ rejection (the gate fails closed) and a wait is a tool error.
 
 from __future__ import annotations
 
+import email.utils
+import time
 from typing import Any
 
 
@@ -43,12 +48,18 @@ class ParkRun(Exception):
     """
 
     def __init__(
-        self, *, until: float | None = None, event: str | None = None, note: str = ""
+        self,
+        *,
+        until: float | None = None,
+        event: str | None = None,
+        note: str = "",
+        reason: str = "wait",
     ) -> None:
-        super().__init__(note or f"wait until={until} event={event}")
+        super().__init__(note or f"{reason} until={until} event={event}")
         self.until = until
         self.event = event
         self.note = note
+        self.reason = reason  # what parked it, for /tasks and PARKED events
 
 
 class ApprovalDeferred(Exception):
@@ -57,6 +68,37 @@ class ApprovalDeferred(Exception):
     The approver has already sent the request on (it holds the ``approval_id``);
     the answer comes back through ``runtime.answer(ckp_id, approval_id, ...)``.
     """
+
+
+def rate_limited(exc: BaseException) -> bool:
+    """Whether a model call failed because the provider is rate limiting or
+    overloaded (HTTP 429 / 529, or the SDKs' RateLimitError / OverloadedError)."""
+    status = getattr(exc, "status_code", None)
+    if status in (429, 529):
+        return True
+    name = type(exc).__name__
+    return name.endswith("RateLimitError") or name.endswith("OverloadedError")
+
+
+def retry_after(exc: BaseException) -> float | None:
+    """Seconds the provider asked us to wait (``retry-after-ms`` / ``retry-after``),
+    or None when it didn't say."""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None) or {}
+    try:
+        ms = headers.get("retry-after-ms")
+        if ms is not None:
+            return max(float(ms) / 1000, 0.0)
+        value = headers.get("retry-after")
+        if value is None:
+            return None
+        try:
+            return max(float(value), 0.0)
+        except ValueError:
+            when = email.utils.parsedate_to_datetime(value)
+            return max(when.timestamp() - time.time(), 0.0)
+    except (TypeError, ValueError, AttributeError):
+        return None
 
 
 def supports_parking(store: Any) -> bool:

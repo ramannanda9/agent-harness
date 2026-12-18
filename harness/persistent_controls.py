@@ -796,6 +796,8 @@ def _parked_detail(parked: dict) -> str:
         return f"waiting for approval of {approval.get('tool')} ({approval.get('approval_id')})"
     if reason == "wait":
         return f"waiting for {parked.get('event') or 'a time'}"
+    if reason == "rate_limited":
+        return "rate limited; retries when due"
     return str(reason or "parked")
 
 
