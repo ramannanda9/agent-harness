@@ -370,6 +370,12 @@ class AgentRegistry:
 # ══════════════════════════════════════════════════════════════════════════════
 
 
+def _parked(event: Any) -> dict:
+    from agents.base import parked_result
+
+    return parked_result(event.agent_id, event.payload)
+
+
 class AgentRuntime:
     """
     Wire up once. Run any goal — streaming or blocking.
@@ -552,7 +558,13 @@ class AgentRuntime:
                 )
             )
 
-    async def resume_agent(self, ckp_id: str) -> dict:
+    async def resume_agent(
+        self,
+        ckp_id: str,
+        *,
+        decisions: dict[str, Any] | None = None,
+        wake: dict[str, Any] | None = None,
+    ) -> dict:
         """
         Restore and continue an agent run from a checkpoint.
 
@@ -564,6 +576,12 @@ class AgentRuntime:
         passed directly to maybe_resume() / resume_agent().
 
         Requires checkpoint_store to have been passed (or auto-created) in AgentRuntime.
+
+        A run that parks again returns ``{"parked": ..., "ckp_id": ...}`` (see
+        harness/parking.py). ``decisions`` (approval_id -> ApprovalResponse)
+        answers a deferred approval; ``wake`` ({"event", "payload"}) is what
+        woke a run parked on a wait. ``answer``, ``signal`` and ``wake_due``
+        pass these for you.
         """
         from harness.events import EventType
         from harness.runstate import RunState, load_state
@@ -580,6 +598,8 @@ class AgentRuntime:
             raise ValueError(f"Checkpoint {ckp_id!r} is an orchestration, not an agent run.")
 
         agent, tracer = self._agent_for_state(state)
+        agent._decisions = dict(decisions or {})
+        agent._wake = wake
         # state.run_id is the outer run_id; _resume_stream recomputes _ckp_id
         # as f"{run_id}:{agent_id}" so the correct checkpoint key is used.
         tracer.start_run(state.run_id, state.task)
@@ -590,9 +610,97 @@ class AgentRuntime:
                     result = event.payload
                 elif event.type == EventType.ERROR:
                     result = {"answer": "", "confidence": 0.0, "error": event.error}
+                elif event.type == EventType.PARKED and not event.parent_agent_id:
+                    result = _parked(event)
         finally:
             tracer.end_run()
         return result
+
+    # ── Parked runs (harness/parking.py) ──────────────────────────────────────
+
+    def _parking_store(self) -> Any:
+        from harness.parking import supports_parking
+
+        if not supports_parking(self._checkpoint_store):
+            raise RuntimeError(
+                "this needs a checkpoint store that can park runs "
+                "(FileCheckpointStore or PostgresCheckpointStore)"
+            )
+        return self._checkpoint_store
+
+    async def pause(self, ckp_id: str) -> None:
+        """Ask a run to park at its next phase boundary, from any process.
+
+        Returns at once; the run parks when it next checks (after its current
+        phase, so a running tool finishes first). ``resume_agent`` continues it.
+        """
+        await self._parking_store().request_pause(ckp_id)
+
+    async def parked(
+        self, *, due_by: float | None = None, event: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Parked runs, oldest first: each ``{"key", "reason", "at", ...}``."""
+        return await self._parking_store().parked(due_by=due_by, event=event)
+
+    async def answer(
+        self,
+        ckp_id: str,
+        approval_id: str,
+        *,
+        approved: bool,
+        correction: str | None = None,
+        session_allow: bool = False,
+        persistent_allow: bool = False,
+    ) -> dict:
+        """Answer a deferred approval and resume the run that waits for it."""
+        from harness.hitl import ApprovalResponse
+
+        checkpoint = await self._checkpoint_store.read(ckp_id) if self._checkpoint_store else None
+        parked = (checkpoint or {}).get("parked") or {}
+        waiting_for = (parked.get("approval") or {}).get("approval_id")
+        if parked.get("reason") != "approval" or waiting_for != approval_id:
+            raise ValueError(f"{ckp_id!r} isn't waiting for approval {approval_id!r}")
+        decision = ApprovalResponse(
+            approval_id=approval_id,
+            approved=approved,
+            correction=correction,
+            session_allow=session_allow,
+            persistent_allow=persistent_allow,
+        )
+        return await self.resume_agent(ckp_id, decisions={approval_id: decision})
+
+    async def signal(self, event: str, payload: Any = None) -> dict[str, dict]:
+        """Resume every run waiting for ``event``; ``payload`` is what its wait returns.
+
+        Returns each resumed run's result by ckp_id. A run another worker is
+        already driving is skipped.
+        """
+        return await self._wake_each(
+            await self._parking_store().parked(event=event),
+            {"event": event, "payload": payload},
+        )
+
+    async def wake_due(self, now: float | None = None) -> dict[str, dict]:
+        """Resume every run whose wait has come due. Call it on a schedule."""
+        now = time.time() if now is None else now
+        due = [
+            e
+            for e in await self._parking_store().parked(due_by=now)
+            if isinstance(e.get("until"), int | float) and e["until"] <= now
+        ]
+        return await self._wake_each(due, {"at": now})
+
+    async def _wake_each(self, entries: list[dict], wake: dict | None) -> dict[str, dict]:
+        from harness.runlog import RunInUse
+
+        results: dict[str, dict] = {}
+        for entry in entries:
+            key = entry["key"]
+            try:
+                results[key] = await self.resume_agent(key, wake=wake)
+            except (RunInUse, KeyError):
+                continue  # another worker has it, or it finished meanwhile
+        return results
 
     async def history(self, ckp_id: str) -> list[dict]:
         """Where an agent run has been: ``{seq, at, step, phase}`` per record.
@@ -904,6 +1012,8 @@ class AgentRuntime:
                 result = event.payload
             elif event.type == EventType.ERROR:
                 result = {"answer": "", "confidence": 0.0, "error": event.error}
+            elif event.type == EventType.PARKED and not event.parent_agent_id:
+                result = _parked(event)
         return result
 
     async def route(self, goal: str) -> tuple[str, str]:
@@ -984,6 +1094,8 @@ class AgentRuntime:
                 result = event.payload
             elif event.type == EventType.ERROR:
                 result = {"answer": "", "confidence": 0.0, "error": event.error}
+            elif event.type == EventType.PARKED and not event.parent_agent_id:
+                result = _parked(event)
         return result
 
     async def run_agent_stream(self, agent_id: str, task: str):
@@ -1017,6 +1129,8 @@ class AgentRuntime:
                 result = event.payload
             elif event.type == EventType.ERROR:
                 result = {"answer": "", "confidence": 0.0, "error": event.error}
+            elif event.type == EventType.PARKED and not event.parent_agent_id:
+                result = _parked(event)
         return result
 
     async def run(self, goal: str) -> dict:

@@ -61,6 +61,7 @@ harness/exec_policy.py      load_exec_policy — executor tools, sandbox and com
 harness/oauth_browser.py    Localhost OAuth callback server + open_or_print_url — shared by MCP browser-OAuth and LLM login flows
 harness/persistent.py       PersistentAgent + SQLiteSessionStore — durable chat sessions around user-built agents
 harness/postgres.py         Postgres checkpoint + session stores — shared, kept state for runs and sessions
+harness/parking.py          Parked runs — pause, deferred approvals, waits; resumed by answer / signal / wake_due
 orchestrator/planner.py     Hybrid DAG orchestrator — plan, replan, synthesize
 agents/base.py              Generic BaseAgent — ReAct loop, no subclassing needed
 memory/manager.py           MemoryManager — semantic KV + episodic vector
@@ -1123,6 +1124,58 @@ tenants apart, give each its own schema (a pool per tenant, with
 **What stays on one machine.** Background sub-agent tasks (`/tasks`) are still
 held in the process that started them, and memory (semantic, episodic) uses its
 own stores: `RedisSemanticStore` is the shared option there.
+
+## Parked runs: pause, approvals that free the worker, waits
+
+A run can stop on purpose and continue later, on any host that reaches the
+checkpoint store (`harness/parking.py`). It **parks** at a phase boundary:
+records why, releases its lease, and ends its stream with a `PARKED` event.
+`run` / `run_agent` / `resume_agent` return `{"parked": {...}, "ckp_id": ...}`
+instead of an answer. Resuming is the ordinary resume from the step log, so
+nothing that finished runs again.
+
+**Pause.** `await runtime.pause(ckp_id)` from any process, or `agent.pause()`
+in process. The run parks after its current phase (a tool already running
+finishes first); `await runtime.resume_agent(ckp_id)` continues it.
+
+**Approvals that free the worker.** An approver that can't answer now sends the
+request on (a ticket, a message, a page) and raises `ApprovalDeferred`. The run
+parks with the request; the worker is free. When someone answers:
+
+```python
+from harness.parking import ApprovalDeferred
+
+async def approver(req):
+    await tickets.open(req.approval_id, req.tool, req.args)   # your system
+    raise ApprovalDeferred
+
+runtime = AgentRuntime(..., approver=approver, checkpoint_store=store)
+parked = await runtime.run_agent("payer", "refund order 42")
+# later, from the webhook that receives the answer:
+await runtime.answer(parked["ckp_id"], approval_id, approved=True)   # or correction="..."
+```
+
+Resuming without an answer asks the approver again.
+
+**Waits.** A tool raises `ParkRun(until=<unix time>, event=<name>)` to park
+the run; `tools.builtin.wait.WaitTool` (`wait(seconds=, until=, event=)`) lets
+the model do it, optionally capped with `WaitTool(max_seconds=...)`. Then:
+
+```python
+await runtime.signal("payment_received", {"order": 42})   # resumes runs waiting for it
+await runtime.wake_due()                                 # resumes runs whose time came; run on a schedule
+await runtime.parked()                                   # what's parked, and why
+```
+
+The wait call returns the signal's payload, or that the time came.
+
+**Where it works.** Pausing from outside, `parked`, `signal` and `wake_due`
+need a store that indexes parked runs: `FileCheckpointStore` or
+`PostgresCheckpointStore` (Redis doesn't). Only a top-level run parks: inside
+a sub-agent or an orchestrated task, a deferred approval is a rejection (the
+gate fails closed) and a wait is a tool error. `PersistentAgent` chat turns
+don't park, and approvals there block as before. `purge` keeps parked runs
+however old.
 
 ## Console rendering
 

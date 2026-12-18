@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import dataclasses
 import json
 import logging
 import os
@@ -41,6 +42,7 @@ from typing import Any
 from harness.checkpoint import _ResumeHint
 from harness.events import BusEvent, EventType
 from harness.llm.reasoning import ReasoningEffort, validate_reasoning_effort
+from harness.parking import ApprovalDeferred, ParkRun, supports_parking
 from harness.runlog import RunLog, supports_log
 from harness.runstate import ActionState, ActionStatus, ErrorKind, Phase, RunState
 from harness.skills import Skill
@@ -265,6 +267,15 @@ class BaseAgent:
         # hallucinates a recursive delegation chain gets stopped at a
         # bounded level rather than hanging the framework.
         self._subagent_depth: int = 0
+        # Parking (harness.parking). Only a top-level run parks; clones, which
+        # run as a sub-agent or an orchestrated task, can't.
+        self._can_park: bool = True
+        self._pause_requested: bool = False
+        # Approval decisions brought back to a run parked on a deferred
+        # approval: approval_id -> ApprovalResponse, used instead of asking.
+        self._decisions: dict[str, Any] = {}
+        # What woke a run parked on a wait: {"event": name, "payload": ...}.
+        self._wake: dict[str, Any] | None = None
 
     # ── Async steering ────────────────────────────────────────────────────────
 
@@ -295,12 +306,29 @@ class BaseAgent:
         clone._resume_key = ""
         clone._subagent_depth = self._subagent_depth
         clone._steering = asyncio.Queue()
+        clone._can_park = False
+        clone._pause_requested = False
+        clone._decisions = {}
+        clone._wake = None
         clone._tool_cache = {} if self.config.cache_tool_results else None
         clone._tools = {
             name: (tool.clone_for_run() if hasattr(tool, "clone_for_run") else tool)
             for name, tool in self._tools.items()
         }
         return clone
+
+    def pause(self) -> None:
+        """Park this run at its next phase boundary (see harness.parking).
+
+        A tool or sub-agent already running finishes first. From another
+        process, use ``runtime.pause(ckp_id)``, which goes through the store.
+        """
+        self._pause_requested = True
+
+    def _parkable(self) -> bool:
+        """Only a top-level run parks: an orchestrated or delegated one is held
+        by its parent, which can't be stopped from inside."""
+        return self._can_park and (not self._resume_key or self._resume_key == self._ckp_id)
 
     def steer(self, text: str) -> None:
         """Inject human guidance to be consumed at the next ReAct step boundary.
@@ -420,7 +448,7 @@ class BaseAgent:
                         if event.type == EventType.TASK_DONE:
                             await self._clear_checkpoint(run_id)
                             hint.done = True
-                        elif event.type == EventType.ERROR:
+                        elif event.type in (EventType.ERROR, EventType.PARKED):
                             # Terminal ERROR (max_steps, budget exceeded, mid-run
                             # crash translated to ERROR by ``_run_stream_internal``)
                             # is "the agent ran to completion but failed", NOT a
@@ -484,6 +512,9 @@ class BaseAgent:
             if hasattr(self._guard, "restore"):
                 self._guard.restore(state.budget)
 
+        if state.parked is not None:
+            self._settle_parked(state)
+
         yield BusEvent.resumed(
             self.config.agent_id,
             step=state.step,
@@ -503,6 +534,9 @@ class BaseAgent:
             else contextlib.nullcontext()
         )
         async with self._lease(), source_cm:
+            store = self._checkpoint_store
+            if supports_parking(store):
+                await store.unpark(self._ckp_id)  # resumed: no longer parked or paused
             await self._open_log(fresh=False)
             async with _ResumeHint(
                 self._resume_key,
@@ -520,7 +554,7 @@ class BaseAgent:
                         if event.type == EventType.TASK_DONE:
                             await self._clear_checkpoint(run_id)
                             hint.done = True
-                        elif event.type == EventType.ERROR:
+                        elif event.type in (EventType.ERROR, EventType.PARKED):
                             hint.done = True
                     yield event
 
@@ -559,6 +593,8 @@ class BaseAgent:
             elif event.type == EventType.ERROR:
                 steps = event.payload.get("steps", last_step) if event.payload else last_step
                 result = self._error_result(event.error, steps=steps)
+            elif event.type == EventType.PARKED and not event.parent_agent_id:
+                result = parked_result(self.config.agent_id, event.payload)
         return result
 
     # ── System Prompt ─────────────────────────────────────────────────────────
@@ -639,6 +675,56 @@ class BaseAgent:
             # kept), and a failed one resumes from where it was still running.
             if not state.is_terminal or (state.phase is Phase.DONE and self.config.keep_history):
                 await self._record(state)
+            if not state.is_terminal and state.parked is None and await self._pause_wanted():
+                state.parked = {"reason": "paused"}
+            if state.parked is not None:
+                yield await self._park(state)
+                return
+
+    async def _pause_wanted(self) -> bool:
+        """Has anyone asked this run to pause: in process, or through the store."""
+        if not self._parkable():
+            return False
+        if self._pause_requested:
+            return True
+        store = self._checkpoint_store
+        if self._checkpoint_resume_enabled and supports_parking(store):
+            return bool(await store.pause_requested(self._ckp_id))
+        return False
+
+    async def _park(self, state: RunState) -> BusEvent:
+        """Stop here on purpose: record why, index it, and say so.
+
+        The caller returns right after, so the lease is released and the
+        stream ends with this event. Resuming is the ordinary resume.
+        """
+        self._pause_requested = False
+        await self._persist(state)
+        store = self._checkpoint_store
+        if self._checkpoint_resume_enabled and supports_parking(store):
+            await store.park(self._ckp_id, {**state.parked, "agent_id": self.config.agent_id})
+        return BusEvent.parked(
+            self.config.agent_id,
+            ckp_id=self._ckp_id,
+            step=state.step,
+            phase=state.phase.value,
+            parked=state.parked or {},
+        )
+
+    def _settle_parked(self, state: RunState) -> None:
+        """Clear a parked state on resume. A wait's call gets its observation:
+        the signalled event's payload, or that the time came (or didn't)."""
+        parked = state.parked or {}
+        state.parked = None
+        if parked.get("reason") != "wait":
+            return  # a pause continues as it was; an approval is asked or answered
+        index = parked.get("action")
+        if not isinstance(index, int) or not 0 <= index < len(state.actions):
+            return
+        action = state.actions[index]
+        action.observation = _wake_observation(parked, self._wake)
+        action.status = ActionStatus.EXECUTED
+        self._wake = None
 
     async def _advance(self, state: RunState) -> AsyncGenerator[BusEvent, None]:
         """Run exactly one phase."""
@@ -876,6 +962,8 @@ class BaseAgent:
             )
 
             approval = await self._gate_action(state, action)
+            if approval is _DEFERRED:
+                return  # parked at APPROVE; this action stays PENDING
             if approval is not None and approval.correction:
                 # The human redirected instead of answering. Drop the batch,
                 # feed the correction back, and think again.
@@ -931,6 +1019,8 @@ class BaseAgent:
 
         if gated:
             await self._persist(state)
+        if state.parked is not None:
+            return  # parked at ACT on a wait; the call settles when the run resumes
         state.phase = Phase.OBSERVE
 
     async def _execute_actions(
@@ -965,10 +1055,19 @@ class BaseAgent:
             action.status = ActionStatus.EXECUTED
             await self._record(state)
 
+        waits: list[tuple[ActionState, ParkRun]] = []
+
         async def run_plain(action: ActionState, tool: Any) -> None:
-            value = await self._execute_tool(
-                action.tool, action.args, tool=tool, idempotency_key=self._call_key(state, action)
-            )
+            try:
+                value = await self._execute_tool(
+                    action.tool,
+                    action.args,
+                    tool=tool,
+                    idempotency_key=self._call_key(state, action),
+                )
+            except ParkRun as park:
+                waits.append((action, park))
+                return
             await land(action, value)
 
         for action in actions:
@@ -1028,8 +1127,33 @@ class BaseAgent:
         elif plain_tasks:
             await asyncio.gather(*plain_tasks)
 
+        waiting = await self._park_on_wait(state, waits, land)
         for action in actions:
-            action.status = ActionStatus.EXECUTED
+            if action is not waiting:
+                action.status = ActionStatus.EXECUTED
+
+    async def _park_on_wait(self, state: RunState, waits: list, land: Any) -> ActionState | None:
+        """Turn the first wait a tool asked for into a park; refuse the rest.
+
+        Returns the action the run is waiting on, which stays APPROVED until
+        the run resumes and :meth:`_settle_parked` gives it an observation.
+        """
+        waiting: ActionState | None = None
+        for action, park in waits:
+            if waiting is None and self._parkable():
+                waiting = action
+                state.parked = {
+                    "reason": "wait",
+                    "until": park.until,
+                    "event": park.event,
+                    "note": park.note,
+                    "action": next(i for i, a in enumerate(state.actions) if a is action),
+                }
+            elif waiting is None:
+                await land(action, f"Tool error ({action.tool}): this run can't wait here")
+            else:
+                await land(action, f"Tool error ({action.tool}): one wait per step")
+        return waiting
 
     def _call_key(self, state: RunState, action: ActionState) -> str:
         """The same key every time this call is attempted, across resumes."""
@@ -1464,6 +1588,8 @@ class BaseAgent:
                 result = await tool.execute(**args, idempotency_key=idempotency_key)
             else:
                 result = await tool.execute(**args)
+        except ParkRun:
+            raise  # not a failure: the run parks (harness.parking)
         except Exception as e:
             logger.error("Tool %s failed: %s", name, e)
             return f"Tool error ({name}): {e}"
@@ -1501,6 +1627,7 @@ class BaseAgent:
             ApprovalResponse,
             ask_approver,
             is_allowed,
+            remember_allow,
             request_approval,
         )
 
@@ -1535,8 +1662,25 @@ class BaseAgent:
             resume_hint=self._hitl_resume_hint if not self._checkpoint_resume_enabled else None,
             note=f"policy asks: {decided[1]}" if policy_asks else None,
         )
+        decision = self._decisions.pop(action.approval_id, None)
+        if decision is not None:  # answered while the run was parked
+            remember_allow(req, decision)
+            return decision
         if self._approver is not None:
-            return await ask_approver(self._approver, req, self._guard)
+            try:
+                return await ask_approver(self._approver, req, self._guard)
+            except ApprovalDeferred:
+                if not self._parkable():
+                    logger.warning(
+                        "approval for %s deferred in a nested run, which can't park; rejecting",
+                        action.tool,
+                    )
+                    action.observation = (
+                        "Rejected: the approval was deferred, and this run can't wait for it"
+                    )
+                    return ApprovalResponse(approval_id=action.approval_id, approved=False)
+                state.parked = {"reason": "approval", "approval": dataclasses.asdict(req)}
+                return _DEFERRED
         return await request_approval(req, self._guard)
 
     async def _inject_human_guidance(self, assistant_message: str, correction: str) -> None:
@@ -1552,6 +1696,42 @@ class BaseAgent:
     async def _clear_checkpoint(self, run_id: str) -> None:
         if self._checkpoint_store and not (self._log is not None and self.config.keep_history):
             await self._checkpoint_store.delete(self._ckp_id)
+
+
+# Returned by _gate_action when the approver deferred: the run parks at APPROVE.
+_DEFERRED: Any = object()
+
+
+def parked_result(agent_id: str, payload: dict) -> dict:
+    """What ``run`` / ``resume_agent`` return for a run that parked."""
+    return {
+        "agent_id": agent_id,
+        "answer": "",
+        "ckp_id": payload.get("ckp_id"),
+        "parked": payload.get("parked"),
+    }
+
+
+def _wake_observation(parked: dict, wake: dict | None) -> Any:
+    """What a wait call returns when its run resumes."""
+    if wake is not None and "event" in wake:
+        payload = wake.get("payload")
+        if payload is None:
+            return f"Event '{wake.get('event')}' arrived."
+        return payload if isinstance(payload, str | dict | list) else str(payload)
+    until = parked.get("until")
+    woke_at = (wake or {}).get("at")  # wake_due's clock, when it woke the run
+    now = (
+        datetime.fromtimestamp(woke_at, timezone.utc)
+        if isinstance(woke_at, int | float)
+        else datetime.now(timezone.utc)
+    )
+    if isinstance(until, int | float):
+        due = datetime.fromtimestamp(until, timezone.utc)
+        if due <= now:
+            return f"Waited until {due.isoformat(timespec='seconds')}; it is now {now.isoformat(timespec='seconds')}."
+        return f"Resumed early, at {now.isoformat(timespec='seconds')}, before {due.isoformat(timespec='seconds')}."
+    return f"Resumed at {now.isoformat(timespec='seconds')} without the event arriving."
 
 
 def _tool_decision(tool: Any, args: dict) -> tuple[str, str] | None:

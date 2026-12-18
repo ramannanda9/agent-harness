@@ -70,6 +70,7 @@ class EventType(str, Enum):
     MEMORY = "memory"
     HUMAN_GUIDANCE = "human_guidance"  # async steering injected at step boundary
     RESUMED = "resumed"  # a run picked up from a checkpoint; payload: step, phase
+    PARKED = "parked"  # a run stopped on purpose; payload: ckp_id, step, phase, parked
     SUBAGENT_START = "subagent_start"  # SubAgentTool begins; payload: task, invocation_id
     SUBAGENT_DONE = "subagent_done"  # SubAgentTool finished; payload: success, steps, confidence
     TASK_DONE = "task_done"
@@ -167,6 +168,29 @@ class ResumedPayload:
 
     def to_dict(self) -> dict[str, Any]:
         return {"step": self.step, "phase": self.phase, "actions": list(self.actions)}
+
+
+@dataclass(frozen=True)
+class ParkedPayload:
+    """Closes the event stream of a run that stopped on purpose (harness.parking).
+
+    ``parked`` says why and what resumes it: ``{"reason": "paused"}``,
+    ``{"reason": "approval", "approval": <ApprovalRequest fields>}`` or
+    ``{"reason": "wait", "until": <unix time> | None, "event": <name> | None}``.
+    """
+
+    ckp_id: str
+    step: int
+    phase: str
+    parked: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ckp_id": self.ckp_id,
+            "step": self.step,
+            "phase": self.phase,
+            "parked": dict(self.parked),
+        }
 
 
 @dataclass(frozen=True)
@@ -374,6 +398,16 @@ class BusEvent:
             type=EventType.RESUMED,
             agent_id=agent_id,
             payload=ResumedPayload(step=step, phase=phase, actions=actions or []).to_dict(),
+        )
+
+    @classmethod
+    def parked(
+        cls, agent_id: str, *, ckp_id: str, step: int, phase: str, parked: dict[str, Any]
+    ) -> BusEvent:
+        return cls(
+            type=EventType.PARKED,
+            agent_id=agent_id,
+            payload=ParkedPayload(ckp_id=ckp_id, step=step, phase=phase, parked=parked).to_dict(),
         )
 
     @classmethod

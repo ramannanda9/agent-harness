@@ -634,6 +634,12 @@ class PersistentAgent:
         default_model: str | None = None,
     ) -> None:
         self._coordinator = coordinator
+        # A chat turn has to finish to be written to the session, and nothing
+        # resumes a parked background task yet, so no agent here parks
+        # (harness/parking.py): approvals block, as before.
+        for agent in iter_agents(coordinator):
+            if hasattr(agent, "_can_park"):
+                agent._can_park = False
         self._session_store = session_store
         self._memory = memory
         # Explicit summarizer/control LLM, if the caller supplied one. When
