@@ -9,10 +9,11 @@ harness/registry.py — AgentRegistry + ToolRegistry.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -740,7 +741,12 @@ class AgentRuntime:
         ]
         return await self._wake_each(due, {"at": now})
 
-    async def run_waker(self, interval: float = 15.0) -> None:
+    async def run_waker(
+        self,
+        interval: float = 15.0,
+        *,
+        on_done: Callable[[str, dict[str, Any]], Any] | None = None,
+    ) -> None:
         """Resume parked runs as their time comes, until cancelled or drained.
 
         Every ``interval`` seconds it looks for runs whose ``until`` has passed
@@ -752,12 +758,21 @@ class AgentRuntime:
         Safe on several workers: a run one of them resumed is skipped by the
         others (its lease). ``drain()`` stops it starting new resumes and pauses
         the ones it started.
+
+        ``on_done(ckp_id, result)`` gets each resumed run's result, since whoever
+        started the run was told "parked" and has moved on: deliver it from there
+        (a webhook, a row, a queue). A run that parked again has ``"parked"`` in
+        its result. It may be async; its errors are logged.
         """
         waking: dict[str, asyncio.Task[None]] = {}
 
         async def wake(entry: dict[str, Any], now: float) -> None:
             try:
-                await self._wake_each([entry], {"at": now})
+                for key, result in (await self._wake_each([entry], {"at": now})).items():
+                    if on_done is not None:
+                        delivered = on_done(key, result)
+                        if inspect.isawaitable(delivered):
+                            await delivered
             except Exception:  # noqa: BLE001 - one run's failure must not stop the waker
                 logger.exception("waking parked run %s failed", entry.get("key"))
             finally:

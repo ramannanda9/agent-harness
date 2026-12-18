@@ -1162,7 +1162,9 @@ stops at a spend cap or outside business hours.
 waker = asyncio.create_task(runtime.run_waker(interval=15))
 ```
 
-It resumes each run as its time comes, each as its own task. It's safe on
+It resumes each run as its time comes, each as its own task. Whoever started
+a run was told it parked and has moved on, so pass `on_done(ckp_id, result)`
+to deliver the result once it finishes (a webhook, a row, a queue). It's safe on
 several workers, because a run's lease lets only one of them resume it, and
 `drain()` stops it. Without a long-lived worker, call `await runtime.wake_due()`
 from cron. Each chat turn wakes its own session's due background tasks;

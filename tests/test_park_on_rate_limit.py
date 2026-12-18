@@ -295,6 +295,26 @@ async def test_the_waker_resumes_runs_as_they_come_due(tmp_path):
         waker.cancel()
 
 
+async def test_the_waker_delivers_each_resumed_runs_result(tmp_path):
+    api = Api(error=RateLimitError({"retry-after": "0.05"}))
+    rt = runtime(tmp_path, Limited(call("api"), refusals=0), api)
+    parked = await rt.run_agent("a", "hello")
+    delivered: dict = {}
+
+    async def on_done(ckp_id, result):
+        delivered[ckp_id] = result
+
+    waker = asyncio.create_task(rt.run_waker(interval=0.02, on_done=on_done))
+    try:
+        for _ in range(200):
+            if delivered:
+                break
+            await asyncio.sleep(0.01)
+        assert delivered[parked["ckp_id"]]["answer"] == "ok: api answered x"
+    finally:
+        waker.cancel()
+
+
 async def test_drain_stops_the_waker(tmp_path):
     rt = runtime(tmp_path, Limited(call("api"), refusals=0), Api(refusals=0))
     waker = asyncio.create_task(rt.run_waker(interval=0.01))
