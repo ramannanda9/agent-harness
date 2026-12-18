@@ -3,7 +3,8 @@
 Register it like any tool. The run stops after this step, frees its worker, and
 resumes when ``runtime.wake_due()`` finds it due or ``runtime.signal(event, ...)``
 names its event; the call's observation is the event's payload, or that the time
-came. Only a top-level run can wait; elsewhere the call is a tool error.
+came. A sub-agent or plan task waits too, parking its root; with no checkpoint
+store the call is a tool error.
 """
 
 from __future__ import annotations

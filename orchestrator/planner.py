@@ -28,6 +28,7 @@ Public API:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import uuid
@@ -217,6 +218,71 @@ class Orchestrator:
         self._eval = eval_config or EvalConfig()
         self._checkpoint_store = checkpoint_store
         self._run_id = run_id or str(uuid.uuid4())
+        # Parking (harness/parking.py): the orchestration is the root of its
+        # tasks' runs. A task that parks parks it; waking it resumes them.
+        self._can_park = True
+        self._pause_requested = False
+        self._decisions: dict[str, Any] = {}
+        self._wake: dict[str, Any] | None = None
+        self._parked: dict[str, Any] | None = None
+        self._park_tags: dict[str, Any] = {}  # set by AgentRuntime: queue, pipeline
+
+    # ── Parking ────────────────────────────────────────────────────────────────
+
+    def _lease(self) -> Any:
+        """Hold the orchestration exclusively while driving it, if the store can."""
+        lease = getattr(self._checkpoint_store, "lease", None)
+        return lease(self._run_id) if callable(lease) else contextlib.nullcontext()
+
+    def pause(self) -> None:
+        """Park the orchestration: its running tasks park at their next step."""
+        self._pause_requested = True
+
+    def _parkable(self) -> bool:
+        from harness.runlog import supports_log
+
+        return self._can_park and supports_log(self._checkpoint_store)
+
+    async def _pause_wanted(self) -> bool:
+        from harness.parking import supports_parking
+
+        if not self._parkable():
+            return False
+        if self._pause_requested:
+            return True
+        store = self._checkpoint_store
+        if store is None or not supports_parking(store):
+            return False
+        return bool(await store.pause_requested(self._run_id))
+
+    async def _park_plan(
+        self,
+        goal: str,
+        plan: Plan,
+        tasks: dict[str, TaskState],
+        replan_count: int,
+        aborted: bool,
+        parked_tasks: dict[str, Any],
+    ) -> BusEvent:
+        """Stop the orchestration: its parked tasks stay RUNNING, to resume."""
+        from harness.parking import child_entry, combine_held, supports_parking
+
+        self._pause_requested = False
+        if parked_tasks:
+            self._parked = combine_held(
+                [child_entry(tid, child) for tid, child in parked_tasks.items()]
+            )
+        else:
+            self._parked = {"reason": "paused"}
+        self._parked = {**self._parked, **self._park_tags}  # queue, pipeline
+        await self._write_orch_checkpoint(goal, plan, tasks, replan_count, aborted)
+        store = self._checkpoint_store
+        if store is not None and supports_parking(store):
+            await store.park(self._run_id, {**self._parked, "agent_id": "orchestrator"})
+        self._tracer.end_run()
+        return BusEvent.parked(
+            "orchestrator", ckp_id=self._run_id, step=0, phase="act", parked=self._parked
+        )
 
     # ── Streaming entry points ─────────────────────────────────────────────────
 
@@ -243,12 +309,16 @@ class Orchestrator:
 
         # ── 2. Execute ─────────────────────────────────────────────────────────
         self._set_agent_resume_keys()
-        await self._write_orch_checkpoint(goal, plan, _initial_task_states(plan), 0)
-        async with _ResumeHint(self._run_id, self._checkpoint_store, "Orchestration") as hint:
-            async for event in self._execute_plan_stream(goal, plan, {}, 0):
-                if event.type == EventType.DONE:
-                    hint.done = True
-                yield event
+        async with self._lease():  # one driver at a time, as for an agent run
+            await self._write_orch_checkpoint(goal, plan, _initial_task_states(plan), 0)
+            async with _ResumeHint(self._run_id, self._checkpoint_store, "Orchestration") as hint:
+                async for event in self._execute_plan_stream(goal, plan, {}, 0):
+                    if (
+                        event.type in (EventType.DONE, EventType.PARKED)
+                        and not event.parent_agent_id
+                    ):
+                        hint.done = True
+                    yield event
 
     async def resume_stream(self, state: OrchestratorState) -> AsyncGenerator[BusEvent, None]:
         """Re-enter execution from a saved checkpoint.
@@ -258,6 +328,11 @@ class Orchestrator:
         queued for retry has a result *and* still needs running, and the old
         derivation skipped it.
         """
+        from harness.parking import supports_parking, wake_meets
+        from harness.runlog import RunInUse
+        from harness.runstate import load_state
+
+        loaded = state.to_dict() if state.parked is not None else None  # parked: check
         goal = state.goal
         plan = _plan_from_dict(state.plan)
         completed = {tid: _task_result_from_dict(r) for tid, r in state.recorded_results().items()}
@@ -268,21 +343,44 @@ class Orchestrator:
         )
         self._tracer.start_run(self._run_id, goal)
 
-        yield BusEvent.plan("orchestrator", plan=state.plan, resumed=True)
+        if state.parked is not None and not wake_meets(state.parked, self._wake, self._decisions):
+            self._tracer.end_run()
+            yield BusEvent.parked(
+                "orchestrator", ckp_id=self._run_id, step=0, phase="act", parked=state.parked
+            )
+            return
 
-        self._set_agent_resume_keys()
-        async with _ResumeHint(self._run_id, self._checkpoint_store, "Orchestration") as hint:
-            async for event in self._execute_plan_stream(
-                goal,
-                plan,
-                completed,
-                state.replan_count,
-                task_states=state.tasks,
-                aborted=state.aborted,
-            ):
-                if event.type == EventType.DONE:
-                    hint.done = True
-                yield event
+        store = self._checkpoint_store
+        async with self._lease():
+            # Two resumers (a held call and a waker, two workers) can both read
+            # the parked plan before either leases it. Once leased, the stored
+            # state must still be the one read: if the run finished or moved on
+            # meanwhile, this copy is stale. Step back rather than run it again.
+            if store is not None and loaded is not None:
+                stored = await store.read(self._run_id)
+                if stored is None or load_state(stored).to_dict() != loaded:
+                    raise RunInUse(self._run_id)
+            if store is not None and supports_parking(store):
+                await store.unpark(self._run_id)
+
+            yield BusEvent.plan("orchestrator", plan=state.plan, resumed=True)
+
+            self._set_agent_resume_keys()
+            async with _ResumeHint(self._run_id, self._checkpoint_store, "Orchestration") as hint:
+                async for event in self._execute_plan_stream(
+                    goal,
+                    plan,
+                    completed,
+                    state.replan_count,
+                    task_states=state.tasks,
+                    aborted=state.aborted,
+                ):
+                    if (
+                        event.type in (EventType.DONE, EventType.PARKED)
+                        and not event.parent_agent_id
+                    ):
+                        hint.done = True
+                    yield event
 
     async def run_with_plan_stream(self, plan: Plan, goal: str) -> AsyncGenerator[BusEvent, None]:
         """Execute a caller-supplied plan, bypassing the LLM planner entirely.
@@ -306,12 +404,16 @@ class Orchestrator:
         yield BusEvent.plan("orchestrator", plan=_plan_to_dict(plan), pre_built=True)
 
         self._set_agent_resume_keys()
-        await self._write_orch_checkpoint(goal, plan, _initial_task_states(plan), 0)
-        async with _ResumeHint(self._run_id, self._checkpoint_store, "Orchestration") as hint:
-            async for event in self._execute_plan_stream(goal, plan, {}, 0):
-                if event.type == EventType.DONE:
-                    hint.done = True
-                yield event
+        async with self._lease():  # one driver at a time, as for an agent run
+            await self._write_orch_checkpoint(goal, plan, _initial_task_states(plan), 0)
+            async with _ResumeHint(self._run_id, self._checkpoint_store, "Orchestration") as hint:
+                async for event in self._execute_plan_stream(goal, plan, {}, 0):
+                    if (
+                        event.type in (EventType.DONE, EventType.PARKED)
+                        and not event.parent_agent_id
+                    ):
+                        hint.done = True
+                    yield event
 
     def _set_agent_resume_keys(self) -> None:
         """Tell every agent to print --resume <run_id> so humans resume the orchestration."""
@@ -337,10 +439,18 @@ class Orchestrator:
         # results map — a task that failed and is queued for retry is in both.
         pending: list[Task] = [t for t in plan.tasks if tasks[t.id].status in _OUTSTANDING]
         replan_count = replan_count_init
+        # Tasks whose agent parked: they stay RUNNING, and the orchestration
+        # parks once nothing else can run (harness/parking.py).
+        parked_tasks: dict[str, Any] = {}
 
         while pending and not aborted:
             self._guard.check()
+            if await self._pause_wanted():
+                yield await self._park_plan(goal, plan, tasks, replan_count, aborted, parked_tasks)
+                return
             ready = [t for t in pending if all(dep in completed for dep in t.depends_on)]
+            if not ready and parked_tasks:
+                break  # the rest wait on a parked task
             if not ready:
                 logger.warning(
                     "Dependency deadlock — remaining tasks: %s",
@@ -360,10 +470,17 @@ class Orchestrator:
             await self._write_orch_checkpoint(goal, plan, tasks, replan_count, aborted)
 
             batch_results: dict[str, TaskResult] = {}
+            batch_parked: dict[str, Any] = {}
             async for event in self._run_batch(
-                goal, ready, batch_results, completed, resume_states=resume_states
+                goal,
+                ready,
+                batch_results,
+                completed,
+                resume_states=resume_states,
+                parked_out=batch_parked,
             ):
                 yield event
+            parked_tasks.update(batch_parked)
 
             for t in ready:
                 if t in pending:
@@ -483,6 +600,10 @@ class Orchestrator:
                     trigger_task=task.id,
                     new_task_count=len(pending),
                 )
+
+        if parked_tasks and not aborted:
+            yield await self._park_plan(goal, plan, tasks, replan_count, aborted, parked_tasks)
+            return
 
         all_results = list(completed.values())
 
@@ -611,6 +732,7 @@ class Orchestrator:
                 tasks=dict(tasks),
                 replan_count=replan_count,
                 aborted=aborted,
+                parked=self._parked,
             ).to_dict(),
         )
 
@@ -710,6 +832,7 @@ class Orchestrator:
         results_out: dict[str, TaskResult],
         completed_results: dict[str, TaskResult] | None = None,
         resume_states: dict[str, Any] | None = None,
+        parked_out: dict[str, Any] | None = None,
     ) -> AsyncGenerator[BusEvent, None]:
         """
         Run a batch of ready tasks in parallel, forwarding each agent's events
@@ -723,6 +846,8 @@ class Orchestrator:
         interrupted mid-flight; those continue from where their agent got to
         rather than starting over.
         """
+        from harness.parking import ChildParked
+
         bus: asyncio.Queue = asyncio.Queue()
         DRIVER_DONE = object()
 
@@ -773,6 +898,11 @@ class Orchestrator:
             # _set_agent_resume_keys ran against the registered instances, so
             # carry the outer run id onto the copy this task actually drives.
             agent._resume_key = registered._resume_key or self._run_id
+            # Parks go up, wakes come down: the task's agent parks into the
+            # orchestration, and gets what woke it, and the approval answers.
+            agent._parent = self
+            agent._wake = self._wake
+            agent._decisions = self._decisions
 
             resume_state = (resume_states or {}).get(task.id)
             stream = (
@@ -783,8 +913,12 @@ class Orchestrator:
 
             last_done: dict | None = None
             last_error: str | None = None
+            last_parked: dict[str, Any] | None = None
             try:
                 async for event in stream:
+                    if event.type == EventType.PARKED and not event.parent_agent_id:
+                        last_parked = event.payload  # the orchestration parks instead
+                        continue
                     if event.type == EventType.TASK_DONE:
                         last_done = event.payload
                     elif event.type == EventType.ERROR:
@@ -798,6 +932,20 @@ class Orchestrator:
                     e,
                 )
                 last_error = str(e)
+
+            if last_parked is not None and last_done is None:
+                await bus.put(
+                    (
+                        task,
+                        ChildParked(
+                            agent_id=task.agent_id,
+                            ckp_id=str(last_parked.get("ckp_id") or ""),
+                            parked=dict(last_parked.get("parked") or {}),
+                        ),
+                    )
+                )
+                await bus.put((task, DRIVER_DONE))
+                return
 
             if last_done is not None:
                 result = TaskResult(
@@ -858,6 +1006,8 @@ class Orchestrator:
                         yield payload
                 elif isinstance(payload, TaskResult):
                     results_out[task.id] = payload
+                elif parked_out is not None and isinstance(payload, ChildParked):
+                    parked_out[task.id] = payload
         finally:
             await asyncio.gather(*drivers, return_exceptions=True)
 

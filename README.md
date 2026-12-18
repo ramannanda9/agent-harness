@@ -1121,9 +1121,10 @@ and runs: ids are global and `list_sessions()` returns them all. To keep
 tenants apart, give each its own schema (a pool per tenant, with
 `?options=-csearch_path%3Dtenant_42`) or its own database.
 
-**What stays on one machine.** Background sub-agent tasks (`/tasks`) are still
-held in the process that started them, and memory (semantic, episodic) uses its
-own stores: `RedisSemanticStore` is the shared option there.
+**What stays on one machine.** Memory (semantic, episodic) uses its own
+stores: `RedisSemanticStore` is the shared option there. Background tasks are
+kept in the session store (see [Background tasks that outlive the
+process](#background-tasks-that-outlive-the-process)).
 
 ## Parked runs: pause, approvals that free the worker, waits
 
@@ -1134,9 +1135,91 @@ records why, releases its lease, and ends its stream with a `PARKED` event.
 instead of an answer. Resuming is the ordinary resume from the step log, so
 nothing that finished runs again.
 
+**Parks go up, wakes come down.** Every run finishes, fails, or parks at its
+root: the run a caller started (`run_agent`, `dispatch`, `run_stream(goal)`, a
+background task). A sub-agent that parks parks its parent on that call; a plan
+task that parks parks the plan, once its other ready tasks finish. Only the
+root is listed in `parked()`, waking at the earliest time below it, on any event
+below it, and with every approval below it. `wake_due`, `signal`, `answer` and
+`pause` act on the root and reach the run that waits; one whose own time hasn't
+come parks again at once. A sub-agent with no checkpoint store uses its
+parent's, so it can park and resume.
+
+**Who resumes a parked run.** You write one call, `run_stream` (or
+`run_agent`), and it carries on to the answer through timed waits:
+
+- **A timed wait is held in place.** A rate limit's `Retry-After`, or
+  `wait(seconds=...)`, is waited on by the call that started the run, which
+  then continues: the stream goes on past `PARKED` and `RESUMED`, and
+  `run_agent` returns the result. Waiting costs memory only, not CPU, however
+  long it is. The run is parked in the store meanwhile, so nothing is lost if
+  the process stops. `AgentRuntime(hold_parked_seconds=)` caps the hold
+  (None, the default, means no cap; 0 never holds, for a CLI that should exit
+  and `--resume` later).
+- **A wait for an event or an approval ends the stream** with `PARKED`.
+  Whoever sends it resumes the run, from any process: `signal(event, payload)`
+  from a webhook, `answer(...)` from your approval UI. In the process holding
+  the run, they reach the held call instead.
+- **A run whose holder stopped stays parked** (a crash, a deploy, a CLI that
+  exited): nothing runs in the background to pick it up. Your app resumes it
+  with `resume_stream(key)` / `--resume <key>`, which carries on a parked or
+  crashed run from its log, when the user comes back or a job is retried.
+  To pick them all up, loop over `await runtime.parked()` at boot, or call
+  `wake_due()` from cron (below).
+- **Two resumers, one run.** The lease lets one drive it; the other gets
+  `RunInUse`, and a resumer that read the run before the first finished it
+  steps back rather than repeat it.
+- **Background tasks** hold timed parks the same way
+  (`PersistentAgentConfig.background_hold_seconds`); one left by a stopped
+  process resumes at the session's next chat turn, or on signal / answer.
+
+**Which runs are whose.** A store can be shared, so each run records two
+things when it parks:
+
+- **Its queue**, `AgentRuntime(queue="billing")` (default `"default"`). A
+  runtime lists, signals and wakes only its own queue's runs.
+- **Its pipeline**: a fingerprint of the agent's id, prompt and tools (a
+  plan's: all its agents'). The runtime rebuilds the run from its own code on
+  resume, as a Temporal worker does, so if that code changed (a deploy that
+  renamed a tool, edited a prompt, added a plan agent) resuming raises
+  `PipelineChanged` instead of carrying on with the wrong pipeline.
+  `resume(key, allow_changed=True)` resumes it anyway.
+
+A pipeline you build by hand, outside a runtime, can be resumed only by the
+code that built it. Register it with a runtime to have any worker resume it.
+
 **Pause.** `await runtime.pause(ckp_id)` from any process, or `agent.pause()`
 in process. The run parks after its current phase (a tool already running
 finishes first); `await runtime.resume_agent(ckp_id)` continues it.
+
+**Rate limits.** A model call or tool call that fails with a 429 / overloaded
+error (after the SDK's own retries) parks until the provider's
+`Retry-After`, or `AgentConfig.rate_limit_backoff_seconds` (60) when it doesn't
+say. Waking it makes the same call again; in a parallel step, calls that already
+ran aren't repeated. The agent catches it, so no model client, tool or MCP
+server needs a wrapper. It covers the model API, APIs a tool calls, and a remote
+MCP server's HTTP transport. An MCP tool that reports a failure as an error
+*result* (`isError`) still goes to the model, since there's no status to read.
+`AgentConfig(park_on_rate_limit=False)` restores the old behaviour. In a
+sub-agent or a plan task it parks the root, as above.
+
+Anything else the agent calls can park the run too, by raising
+`ParkRun(until=..., event=..., reason=...)`: for example, a model client that
+stops at a spend cap or outside business hours.
+
+**Runs nobody is holding** (serverless, scheduled jobs, a holder that
+stopped): call `await runtime.wake_due()` from cron or at boot. It resumes
+every run in the queue whose time has come. It's safe on several workers: a run's lease lets only one
+resume it.
+
+**Drain on shutdown.** `runtime.running()` lists the agent runs this runtime is
+driving; `await runtime.drain(timeout=30)` pauses them all and returns once
+they've parked, so a deploy or scale-down hands them to the next worker instead
+of killing them mid-step:
+
+```python
+loop.add_signal_handler(signal.SIGTERM, lambda: asyncio.create_task(runtime.drain(30)))
+```
 
 **Approvals that free the worker.** An approver that can't answer now sends the
 request on (a ticket, a message, a page) and raises `ApprovalDeferred`. The run
@@ -1171,11 +1254,55 @@ The wait call returns the signal's payload, or that the time came.
 
 **Where it works.** Pausing from outside, `parked`, `signal` and `wake_due`
 need a store that indexes parked runs: `FileCheckpointStore` or
-`PostgresCheckpointStore` (Redis doesn't). Only a top-level run parks: inside
-a sub-agent or an orchestrated task, a deferred approval is a rejection (the
-gate fails closed) and a wait is a tool error. `PersistentAgent` chat turns
-don't park, and approvals there block as before. `purge` keeps parked runs
-however old.
+`PostgresCheckpointStore` (Redis doesn't). A run parks only if every run above
+it can: with no checkpoint store, or under a `PersistentAgent` chat turn (which
+doesn't park; approvals there block as before), a deferred approval is a
+rejection (the gate fails closed) and a wait or rate limit is an error.
+Background tasks park (below). `purge` keeps parked runs however old.
+
+### Background tasks that outlive the process
+
+A `PersistentAgent` background task (`background_delegate_<agent>`,
+`/background`) runs its sub-agent on its own copy while the chat carries on.
+Its record — status, answer, the sub-agent's run key, why it's parked — is kept
+in the session store: `InMemorySessionStore`, `SQLiteSessionStore` and
+`PostgresSessionStore` all keep them, so any worker on the same store can list,
+check, collect or cancel a task. (A custom store without
+`save_background_task` / `load_background_task` / `list_background_tasks` keeps
+them in the process, as before.)
+
+When the sub-agent has a checkpoint store that keeps a log (file or Postgres),
+its task can also park and survive a restart:
+
+```python
+await app.answer_background_task(session_id, task_id, approval_id, approved=True)
+await app.signal_background_tasks("payment_received", {"order": 42})
+await app.wake_background_tasks()      # each chat turn wakes its own session's
+await app.recover_background_tasks()   # when a worker starts
+```
+
+- **Approved by the person in the chat.** By default
+  (`PersistentAgentConfig(background_approvals="chat")`) a task's gated call
+  parks and waits for the person: each chat turn starts with an
+  `APPROVAL_PENDING` event for it, `/tasks` lists it, and the person answers
+  with `/tasks approve <task_id>`, `/tasks deny <task_id>` or
+  `/tasks approve <task_id> <guidance>` (skip the call and steer instead). A UI
+  calls `app.pending_approvals(session_id)` and `answer_background_task(...)`.
+  The model can't answer: there's no tool for it. `"inherit"` uses the
+  sub-agent's own approver, or the terminal prompt, as before.
+- **Parked.** A deferred approval, a wait or a pause parks the task:
+  `/tasks` shows it as `parked` with what it waits for. The calls above resume
+  it, and its result is collected as usual.
+- **Recovered.** `recover_background_tasks` resumes tasks still marked running
+  whose process stopped, from the sub-agent's run log. A task a live worker is
+  still driving is left alone: its lease refuses the resume.
+- **Cancelled anywhere.** A parked task is cancelled at once; one running in
+  another process is asked to pause and is cancelled at its next step. A task
+  nobody is driving any more (its process stopped) is cancelled at once, so a
+  stuck `running` task can always be cleared.
+- **Left behind without a run log.** `recover_background_tasks` marks a task
+  failed when the process on this machine that was running it is gone; one
+  started on another host is left for `cancel`.
 
 ## Console rendering
 

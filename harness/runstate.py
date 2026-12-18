@@ -333,6 +333,8 @@ class OrchestratorState:
     replan_count: int = 0
     aborted: bool = False
     budget: dict[str, Any] | None = None
+    # Why the orchestration parked (harness/parking.py): its tasks' parks, or a pause.
+    parked: dict[str, Any] | None = None
     kind: str = "orchestrator"
     version: int = STATE_VERSION
 
@@ -365,6 +367,7 @@ class OrchestratorState:
             "replan_count": self.replan_count,
             "aborted": self.aborted,
             "budget": self.budget,
+            "parked": self.parked,
         }
 
     @classmethod
@@ -377,6 +380,7 @@ class OrchestratorState:
             replan_count=d.get("replan_count", 0),
             aborted=d.get("aborted", False),
             budget=d.get("budget"),
+            parked=d.get("parked"),
             version=d.get("version", STATE_VERSION),
         )
 

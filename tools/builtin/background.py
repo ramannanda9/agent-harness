@@ -118,6 +118,9 @@ def _task_payload(task: Any, *, include_answer: bool) -> dict[str, Any]:
         "error": task.error,
         "collected": task.collected,
     }
+    parked = getattr(task, "parked", None)
+    if parked:
+        payload["parked"] = parked
     if include_answer:
         payload["answer"] = task.answer
     return payload

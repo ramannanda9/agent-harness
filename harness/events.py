@@ -71,6 +71,7 @@ class EventType(str, Enum):
     HUMAN_GUIDANCE = "human_guidance"  # async steering injected at step boundary
     RESUMED = "resumed"  # a run picked up from a checkpoint; payload: step, phase
     PARKED = "parked"  # a run stopped on purpose; payload: ckp_id, step, phase, parked
+    APPROVAL_PENDING = "approval_pending"  # a parked background task awaits the person
     SUBAGENT_START = "subagent_start"  # SubAgentTool begins; payload: task, invocation_id
     SUBAGENT_DONE = "subagent_done"  # SubAgentTool finished; payload: success, steps, confidence
     TASK_DONE = "task_done"
@@ -398,6 +399,30 @@ class BusEvent:
             type=EventType.RESUMED,
             agent_id=agent_id,
             payload=ResumedPayload(step=step, phase=phase, actions=actions or []).to_dict(),
+        )
+
+    @classmethod
+    def approval_pending(
+        cls,
+        agent_id: str,
+        *,
+        task_id: str,
+        approval_id: str,
+        tool: str,
+        args: dict[str, Any],
+    ) -> BusEvent:
+        """A background task parked on a deferred approval, shown at the start of a
+        chat turn until answered. Answer it with ``/tasks approve|deny`` or
+        ``PersistentAgent.answer_background_task``: never from the model."""
+        return cls(
+            type=EventType.APPROVAL_PENDING,
+            agent_id=agent_id,
+            payload={
+                "task_id": task_id,
+                "approval_id": approval_id,
+                "tool": tool,
+                "args": dict(args),
+            },
         )
 
     @classmethod

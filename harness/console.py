@@ -317,6 +317,22 @@ class ConsoleRenderer:
                 file=self._out,
             )
 
+        elif t == EventType.PARKED:
+            parked = p.get("parked") or {}
+            print(
+                f"{self._label(event)} ⏸ parked  {parked.get('reason', '')}  "
+                f"resume key={p.get('ckp_id')}",
+                file=self._out,
+            )
+
+        elif t == EventType.APPROVAL_PENDING:
+            print(
+                f"{self._label(event)} ⏸ background task {p.get('task_id')} waits for approval: "
+                f"{p.get('tool')} {trunc(json.dumps(p.get('args', {}), default=str), 80)}\n"
+                f"    /tasks approve {p.get('task_id')}  |  /tasks deny {p.get('task_id')}",
+                file=self._out,
+            )
+
         elif t == EventType.SUBAGENT_START:
             indent = "  " if event.parent_agent_id else ""
             print(

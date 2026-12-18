@@ -30,6 +30,7 @@ from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any
 
 from harness.events import BusEvent, EventType
+from harness.parking import ChildParked
 
 logger = logging.getLogger(__name__)
 
@@ -140,7 +141,7 @@ class SubAgentTool:
             return None
         return state
 
-    async def resume_stream(self, state: Any) -> AsyncIterator[BusEvent | dict]:
+    async def resume_stream(self, state: Any) -> AsyncIterator[BusEvent | dict | ChildParked]:
         """Continue a delegation from stored state instead of restarting it.
 
         Emits the same ``subagent_start`` / events / terminal-dict shape as
@@ -165,7 +166,7 @@ class SubAgentTool:
     async def execute_stream(
         self,
         **args: Any,
-    ) -> AsyncIterator[BusEvent | dict]:
+    ) -> AsyncIterator[BusEvent | dict | ChildParked]:
         """Run the sub-agent on the delegated task; yield its events; end
         with one terminal dict the parent records as its OBSERVATION.
 
@@ -228,7 +229,7 @@ class SubAgentTool:
         *,
         run_id: str,
         invoking_parent: str,
-    ) -> AsyncIterator[BusEvent | dict]:
+    ) -> AsyncIterator[BusEvent | dict | ChildParked]:
         """Tag and forward a sub-agent's events, then yield the terminal dict.
 
         Shared by :meth:`execute_stream` and :meth:`resume_stream` so a
@@ -236,6 +237,7 @@ class SubAgentTool:
         """
         last_done: dict | None = None
         last_error: str | None = None
+        last_parked: dict[str, Any] | None = None
         try:
             async for event in stream:
                 tagged = BusEvent(
@@ -252,8 +254,20 @@ class SubAgentTool:
                     last_done = event.payload
                 elif event.type == EventType.ERROR:
                     last_error = event.error
+                elif event.type == EventType.PARKED and not event.parent_agent_id:
+                    last_parked = event.payload
         except Exception as exc:  # noqa: BLE001 — surface to parent
             last_error = f"{type(exc).__name__}: {exc}"
+
+        if last_parked is not None and last_done is None:
+            # The sub-agent parked (it could only because the parent can): not
+            # a result. The parent parks on this call and resumes it later.
+            yield ChildParked(
+                agent_id=self.agent_id,
+                ckp_id=str(last_parked.get("ckp_id") or ""),
+                parked=dict(last_parked.get("parked") or {}),
+            )
+            return
 
         yield BusEvent.subagent_done(
             self.agent_id,

@@ -8,14 +8,20 @@ harness/registry.py — AgentRegistry + ToolRegistry.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 import time
 import uuid
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from harness.utils import parse_llm_json
 from orchestrator.planner import Plan
+
+if TYPE_CHECKING:
+    from harness.events import BusEvent
 
 logger = logging.getLogger(__name__)
 
@@ -376,6 +382,34 @@ def _parked(event: Any) -> dict:
     return parked_result(event.agent_id, event.payload)
 
 
+def _check_pipeline(
+    key: str, parked: dict[str, Any] | None, tags: dict[str, Any], allow_changed: bool
+) -> None:
+    """Refuse to resume a parked run under a pipeline other than the one it parked in."""
+    from harness.parking import PipelineChanged
+
+    was = (parked or {}).get("pipeline")
+    if was and not allow_changed and was != tags.get("pipeline"):
+        raise PipelineChanged(key)
+
+
+async def _collect(stream: AsyncIterator[Any]) -> dict:
+    """Drain a root run's events into its result: the answer, an error, or parked."""
+    from harness.events import EventType
+
+    result: dict = {}
+    async for event in stream:
+        if event.parent_agent_id:
+            continue
+        if event.type in (EventType.TASK_DONE, EventType.DONE):
+            result = event.payload
+        elif event.type == EventType.ERROR:
+            result = {"answer": "", "confidence": 0.0, "error": event.error}
+        elif event.type == EventType.PARKED:
+            result = _parked(event)
+    return result
+
+
 class AgentRuntime:
     """
     Wire up once. Run any goal — streaming or blocking.
@@ -426,6 +460,14 @@ class AgentRuntime:
         router_llm: Any | None = None,
         planner_llm: Any | None = None,
         synthesizer_llm: Any | None = None,
+        # ── Parked runs (harness/parking.py) ──────────────────────────────────
+        # A run that parks with a wake time is held in place: the call that
+        # started it waits (costing only memory) and continues. None: however
+        # long; a number caps it; 0 never holds (a CLI that should exit).
+        hold_parked_seconds: float | None = None,
+        # Which runs are this runtime's, on a store others share: it parks,
+        # lists, signals and wakes only its queue's runs.
+        queue: str = "default",
     ) -> None:
         self._agent_registry = agent_registry
         self._tool_registry = tool_registry
@@ -461,6 +503,14 @@ class AgentRuntime:
 
             checkpoint_store = FileCheckpointStore()
         self._checkpoint_store = checkpoint_store
+        # Agent runs this runtime is driving right now, by ckp_id (drain / running).
+        self._active: dict[str, Any] = {}
+        self._draining = False  # set by drain(): no more holding
+        self._hold_parked_seconds = hold_parked_seconds
+        self._queue = queue
+        # Runs held in place by the call that started them: key -> a future
+        # resolved with (wake, decisions) by a signal or answer in this process.
+        self._held: dict[str, asyncio.Future[Any]] = {}
 
     def _attach_budget(self, guard: Any) -> None:
         """Wire the per-run budget guard into every distinct LLM instance.
@@ -480,7 +530,6 @@ class AgentRuntime:
         runtime and use nullcontext for the latter so the wrapping is
         always safe.
         """
-        import contextlib
 
         f = self._steering_source_factory
         if f is not None and hasattr(f, "__aenter__") and hasattr(f, "__aexit__"):
@@ -519,29 +568,20 @@ class AgentRuntime:
         direct ``run_agent_stream`` callers where there's no preceding
         classifier or router call).
         """
-        from agents.base import BaseAgent
 
         if guard is None:
             guard = BudgetGuard(self._guardrail_config)
             self._attach_budget(guard)
 
-        config = self._agent_registry.get(agent_id)
-        agent = BaseAgent(
-            config=config,
-            tools=self._tool_registry.get_subset(config.allowed_tools),
-            memory=self._memory,
-            tracer=tracer,
-            guard=guard,
-            llm=self._llm,
-            checkpoint_store=self._checkpoint_store,
-            steering_source_factory=self._steering_source_factory,
-            approver=self._approver,
-        )
+        agent = self._new_agent(self._agent_registry.get(agent_id), tracer, guard)
         from harness.events import EventType
         from harness.utils import fire
 
         final_result: dict | None = None
-        async for event in agent.run_stream(task, run_id=run_id):
+        async for event in self._holding(
+            agent._checkpoint_key(run_id),
+            self._tracked(agent, run_id, agent.run_stream(task, run_id=run_id)),
+        ):
             if event.type == EventType.TASK_DONE:
                 final_result = event.payload
             yield event
@@ -564,6 +604,7 @@ class AgentRuntime:
         *,
         decisions: dict[str, Any] | None = None,
         wake: dict[str, Any] | None = None,
+        allow_changed: bool = False,
     ) -> dict:
         """
         Restore and continue an agent run from a checkpoint.
@@ -579,44 +620,195 @@ class AgentRuntime:
 
         A run that parks again returns ``{"parked": ..., "ckp_id": ...}`` (see
         harness/parking.py). ``decisions`` (approval_id -> ApprovalResponse)
-        answers a deferred approval; ``wake`` ({"event", "payload"}) is what
-        woke a run parked on a wait. ``answer``, ``signal`` and ``wake_due``
-        pass these for you.
+        answers a deferred approval; ``wake`` ({"event", "payload"} or {"at"}) is
+        what woke a run parked on a wait. ``answer``, ``signal`` and ``wake_due``
+        pass these for you. A parked run whose agent's prompt or tools changed
+        since raises ``PipelineChanged``; ``allow_changed=True`` resumes it anyway.
         """
-        from harness.events import EventType
         from harness.runstate import RunState, load_state
 
         if self._checkpoint_store is None:
             raise RuntimeError("resume_agent requires checkpoint_store")
-
         checkpoint = await self._checkpoint_store.read(ckp_id)
         if checkpoint is None:
             raise KeyError(f"No checkpoint found for ckp_id={ckp_id!r}")
-
-        state = load_state(checkpoint)
-        if not isinstance(state, RunState):
+        if not isinstance(load_state(checkpoint), RunState):
             raise ValueError(f"Checkpoint {ckp_id!r} is an orchestration, not an agent run.")
+        return await _collect(
+            self._holding(
+                ckp_id,
+                self._resume_root(
+                    ckp_id, decisions=decisions, wake=wake, allow_changed=allow_changed
+                ),
+            )
+        )
 
+    async def _resume_root(
+        self,
+        key: str,
+        *,
+        decisions: dict[str, Any] | None = None,
+        wake: dict[str, Any] | None = None,
+        allow_changed: bool = False,
+    ) -> AsyncIterator[BusEvent]:
+        """Resume a root run of either kind, handing it what woke it.
+
+        A parked run records the pipeline it parked under; one this runtime
+        builds differently raises ``PipelineChanged`` unless ``allow_changed``.
+        """
+        from harness.runstate import OrchestratorState, load_state
+
+        if self._checkpoint_store is None:
+            raise RuntimeError("resuming needs a checkpoint_store")
+        checkpoint = await self._checkpoint_store.read(key)
+        if checkpoint is None:
+            raise KeyError(f"No checkpoint found for key={key!r}")
+        state = load_state(checkpoint)
+        if isinstance(state, OrchestratorState):
+            # The orchestrator ends its own trace inside _execute_plan_stream.
+            orchestrator, _tracer, _ = self._build_orchestrator(run_id=key)
+            _check_pipeline(key, state.parked, orchestrator._park_tags, allow_changed)
+            orchestrator._decisions = dict(decisions or {})
+            orchestrator._wake = wake
+            async for event in self._tracked_key(
+                orchestrator, key, orchestrator.resume_stream(state)
+            ):
+                yield event
+            return
         agent, tracer = self._agent_for_state(state)
+        _check_pipeline(key, state.parked, agent._park_tags, allow_changed)
         agent._decisions = dict(decisions or {})
         agent._wake = wake
-        # state.run_id is the outer run_id; _resume_stream recomputes _ckp_id
-        # as f"{run_id}:{agent_id}" so the correct checkpoint key is used.
+        # state.run_id is the outer run_id; _resume_stream recomputes _ckp_id.
         tracer.start_run(state.run_id, state.task)
-        result: dict = {}
         try:
-            async for event in agent._resume_stream(state):
-                if event.type == EventType.TASK_DONE:
-                    result = event.payload
-                elif event.type == EventType.ERROR:
-                    result = {"answer": "", "confidence": 0.0, "error": event.error}
-                elif event.type == EventType.PARKED and not event.parent_agent_id:
-                    result = _parked(event)
+            async for event in self._tracked(agent, state.run_id, agent._resume_stream(state)):
+                yield event
         finally:
             tracer.end_run()
-        return result
+
+    async def _holding(self, key: str, stream: AsyncIterator[BusEvent]) -> AsyncIterator[BusEvent]:
+        """Pass a root run's events through, and hold a short park in place.
+
+        A run that parks with a wake time within ``hold_parked_seconds`` is
+        waited on here and resumed, so the caller's stream goes on to the
+        result. The run is parked (lease released, indexed) meanwhile, so if
+        this process stops, the next call that resumes it carries on from the
+        log. A signal or answer in this process reaches it here.
+        """
+        from harness.events import EventType
+        from harness.runlog import RunInUse
+
+        resumed_here = False
+        while True:
+            parked: dict[str, Any] | None = None
+            try:
+                async for event in stream:
+                    if event.type == EventType.PARKED and not event.parent_agent_id:
+                        parked = event.payload.get("parked") or {}
+                        key = event.payload.get("ckp_id") or key
+                    yield event
+            except RunInUse:
+                if resumed_here:
+                    return  # another resumer won (a signal, a worker taking it over)
+                raise
+            if parked is None:
+                return
+            woken = await self._hold(key, parked)
+            if woken is None:
+                return  # parked: a signal, answer or resume, or a worker, carries on
+            wake, decisions = woken
+            resumed_here = True
+            stream = self._resume_root(key, wake=wake, decisions=decisions)
+
+    async def _hold(self, key: str, parked: dict[str, Any]) -> tuple[Any, Any] | None:
+        """Wait in place for a parked run's time, or for a signal or answer here.
+
+        Returns (wake, decisions) to resume with, or None when the park isn't
+        one to hold: a pause, no wake time (an event or approval: whoever sends
+        it resumes the run, from any process), past the cap, or draining.
+        """
+        until = parked.get("until")
+        cap = self._hold_parked_seconds
+        if (
+            self._draining
+            or parked.get("reason") == "paused"
+            or not isinstance(until, int | float)
+            or (cap is not None and (cap <= 0 or until - time.time() > cap))
+        ):
+            return None
+        future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        self._held[key] = future
+        try:
+            return await asyncio.wait_for(future, timeout=max(until - time.time(), 0.0))
+        except asyncio.TimeoutError:  # not the builtin TimeoutError before 3.11
+            return ({"at": time.time()}, {})
+        finally:
+            if self._held.get(key) is future:
+                del self._held[key]
+
+    def _hand_to_holder(self, key: str, wake: Any, decisions: dict[str, Any]) -> bool:
+        """Give a wake to the call holding ``key`` in this process, if one is."""
+        future = self._held.get(key)
+        if future is None or future.done():
+            return False
+        future.set_result((wake, decisions))
+        return True
 
     # ── Parked runs (harness/parking.py) ──────────────────────────────────────
+
+    async def _tracked(
+        self, agent: Any, run_id: str, stream: AsyncIterator[BusEvent]
+    ) -> AsyncIterator[BusEvent]:
+        """Pass a run's events through, listed in ``running()`` while it goes."""
+        key_of = getattr(agent, "_checkpoint_key", None)
+        key = key_of(run_id) if callable(key_of) else f"{run_id}:{agent.config.agent_id}"
+        async for event in self._tracked_key(agent, key, stream):
+            yield event
+
+    async def _tracked_key(
+        self, runner: Any, key: str, stream: AsyncIterator[BusEvent]
+    ) -> AsyncIterator[BusEvent]:
+        """``_tracked`` for a run whose key is known (an orchestration's run_id)."""
+        agent = runner
+        self._active[key] = agent
+        try:
+            async for event in stream:
+                yield event
+        finally:
+            if self._active.get(key) is agent:
+                del self._active[key]
+
+    def running(self) -> list[str]:
+        """ckp_ids of the agent runs this runtime is driving right now.
+
+        Single-agent runs (dispatch's simple path, run_agent, run_routed,
+        resume_agent); an orchestration's agents aren't listed.
+        """
+        return list(self._active)
+
+    async def drain(self, timeout: float | None = None) -> list[str]:
+        """Pause every run this runtime is driving, and wait for them to stop.
+
+        For a graceful shutdown (a SIGTERM handler, a deploy): each run parks
+        at its next phase boundary, so another worker can ``resume_agent`` it.
+        A run that can't park (no checkpoint store) runs to its end. Returns
+        the ckp_ids that were running; raises ``TimeoutError`` if they haven't
+        all stopped within ``timeout`` seconds.
+        """
+        self._draining = True
+        for future in self._held.values():  # held calls return "parked" now
+            if not future.done():
+                future.set_result(None)
+        keys = self.running()
+        for key in keys:
+            self._active[key].pause()
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while any(key in self._active for key in keys):
+            if deadline is not None and time.monotonic() > deadline:
+                raise TimeoutError(f"still running after {timeout}s: {self.running()}")
+            await asyncio.sleep(0.01)
+        return keys
 
     def _parking_store(self) -> Any:
         from harness.parking import supports_parking
@@ -639,8 +831,8 @@ class AgentRuntime:
     async def parked(
         self, *, due_by: float | None = None, event: str | None = None
     ) -> list[dict[str, Any]]:
-        """Parked runs, oldest first: each ``{"key", "reason", "at", ...}``."""
-        return await self._parking_store().parked(due_by=due_by, event=event)
+        """This queue's parked runs, oldest first: each ``{"key", "reason", "at", ...}``."""
+        return await self._parking_store().parked(due_by=due_by, event=event, queue=self._queue)
 
     async def answer(
         self,
@@ -652,13 +844,17 @@ class AgentRuntime:
         session_allow: bool = False,
         persistent_allow: bool = False,
     ) -> dict:
-        """Answer a deferred approval and resume the run that waits for it."""
+        """Answer a deferred approval and resume the run that waits for it.
+
+        ``ckp_id`` is the root's: an approval a sub-agent or plan task asked for
+        is answered here too, and reaches the run that asked.
+        """
         from harness.hitl import ApprovalResponse
+        from harness.parking import parked_approvals
 
         checkpoint = await self._checkpoint_store.read(ckp_id) if self._checkpoint_store else None
         parked = (checkpoint or {}).get("parked") or {}
-        waiting_for = (parked.get("approval") or {}).get("approval_id")
-        if parked.get("reason") != "approval" or waiting_for != approval_id:
+        if approval_id not in {a.get("approval_id") for a in parked_approvals(parked)}:
             raise ValueError(f"{ckp_id!r} isn't waiting for approval {approval_id!r}")
         decision = ApprovalResponse(
             approval_id=approval_id,
@@ -667,39 +863,56 @@ class AgentRuntime:
             session_allow=session_allow,
             persistent_allow=persistent_allow,
         )
-        return await self.resume_agent(ckp_id, decisions={approval_id: decision})
+        if self._hand_to_holder(ckp_id, None, {approval_id: decision}):
+            return {"ckp_id": ckp_id, "delivered": "to the call holding the run"}
+        return await _collect(self._resume_root(ckp_id, decisions={approval_id: decision}))
 
     async def signal(self, event: str, payload: Any = None) -> dict[str, dict]:
         """Resume every run waiting for ``event``; ``payload`` is what its wait returns.
 
-        Returns each resumed run's result by ckp_id. A run another worker is
-        already driving is skipped.
+        Returns each resumed run's result by root ckp_id. A run held in place by
+        the call that started it gets the event there (and isn't listed); one
+        another worker is already driving is skipped.
         """
-        return await self._wake_each(
-            await self._parking_store().parked(event=event),
-            {"event": event, "payload": payload},
-        )
+        wake = {"event": event, "payload": payload}
+        entries = [
+            e
+            for e in await self._parking_store().parked(event=event, queue=self._queue)
+            if not self._hand_to_holder(e["key"], wake, {})
+        ]
+        return await self._wake_each(entries, wake)
 
     async def wake_due(self, now: float | None = None) -> dict[str, dict]:
-        """Resume every run whose wait has come due. Call it on a schedule."""
+        """Resume every run in this queue whose wait has come due, now.
+
+        For cron or a boot loop: runs whose holder stopped stay parked until
+        something resumes them.
+        A run some call is holding in this process is left to it.
+        """
         now = time.time() if now is None else now
         due = [
             e
-            for e in await self._parking_store().parked(due_by=now)
-            if isinstance(e.get("until"), int | float) and e["until"] <= now
+            for e in await self._parking_store().parked(due_by=now, queue=self._queue)
+            if isinstance(e.get("until"), int | float)
+            and e["until"] <= now
+            and e["key"] not in self._held
         ]
         return await self._wake_each(due, {"at": now})
 
     async def _wake_each(self, entries: list[dict], wake: dict | None) -> dict[str, dict]:
+        from harness.parking import PipelineChanged
         from harness.runlog import RunInUse
 
         results: dict[str, dict] = {}
         for entry in entries:
             key = entry["key"]
             try:
-                results[key] = await self.resume_agent(key, wake=wake)
+                results[key] = await _collect(self._resume_root(key, wake=wake))
             except (RunInUse, KeyError):
                 continue  # another worker has it, or it finished meanwhile
+            except PipelineChanged:
+                # Left for someone to resume with allow_changed=True; the rest go on.
+                logger.warning("parked run %s needs a pipeline this runtime doesn't build", key)
         return results
 
     async def history(self, ckp_id: str) -> list[dict]:
@@ -743,15 +956,22 @@ class AgentRuntime:
         Shared by ``resume_agent`` and ``resume_stream``, which constructed
         the same agent from the same checkpoint in two places.
         """
-        from agents.base import BaseAgent
 
         config = self._agent_registry.get(state.agent_id)
         guard = BudgetGuard(self._guardrail_config)
         self._attach_budget(guard)
         tracer = self._make_tracer()
+        return self._new_agent(config, tracer, guard), tracer
+
+    def _new_agent(self, config: Any, tracer: Any, guard: Any) -> Any:
+        """An agent as this runtime builds it, tagged with its queue and pipeline."""
+        from agents.base import BaseAgent
+        from harness.parking import agent_fingerprint
+
+        tools = self._tool_registry.get_subset(config.allowed_tools)
         agent = BaseAgent(
             config=config,
-            tools=self._tool_registry.get_subset(config.allowed_tools),
+            tools=tools,
             memory=self._memory,
             tracer=tracer,
             guard=guard,
@@ -760,9 +980,18 @@ class AgentRuntime:
             steering_source_factory=self._steering_source_factory,
             approver=self._approver,
         )
-        return agent, tracer
+        agent._park_tags = {"queue": self._queue, "pipeline": agent_fingerprint(config, tools)}
+        return agent
 
-    async def resume_orchestration(self, run_id: str) -> dict:
+    async def _orchestrated(
+        self, orchestrator: Any, stream: AsyncIterator[BusEvent]
+    ) -> AsyncIterator[BusEvent]:
+        """An orchestration's events, tracked (pause, drain) and holding short parks."""
+        key = orchestrator._run_id
+        async for event in self._holding(key, self._tracked_key(orchestrator, key, stream)):
+            yield event
+
+    async def resume_orchestration(self, run_id: str, *, allow_changed: bool = False) -> dict:
         """
         Restore and continue an orchestrated run from an orchestrator checkpoint.
 
@@ -771,7 +1000,6 @@ class AgentRuntime:
 
         Requires checkpoint_store to have been passed (or auto-created) in AgentRuntime.
         """
-        from harness.events import EventType
         from harness.runstate import OrchestratorState, load_state
 
         if self._checkpoint_store is None:
@@ -785,19 +1013,11 @@ class AgentRuntime:
         if not isinstance(state, OrchestratorState):
             raise ValueError(f"Checkpoint {run_id!r} is an agent run, not an orchestration.")
 
-        orchestrator, tracer, _ = self._build_orchestrator(run_id=run_id)
-        result: dict = {}
-        try:
-            async for event in orchestrator.resume_stream(state):
-                if event.type == EventType.DONE:
-                    result = event.payload
-                elif event.type == EventType.ERROR:
-                    result = {"answer": "", "confidence": 0.0, "error": event.error}
-        finally:
-            tracer.end_run()
-        return result
+        return await _collect(
+            self._holding(run_id, self._resume_root(run_id, allow_changed=allow_changed))
+        )
 
-    async def resume_stream(self, key: str):
+    async def resume_stream(self, key: str, *, allow_changed: bool = False):
         """
         Resume a checkpoint and stream BusEvents — dispatches on the state kind.
 
@@ -808,7 +1028,6 @@ class AgentRuntime:
             async for event in runtime.resume_stream(key):
                 ...
         """
-        from harness.runstate import OrchestratorState, load_state
 
         if self._checkpoint_store is None:
             raise RuntimeError("resume_stream requires checkpoint_store")
@@ -817,23 +1036,10 @@ class AgentRuntime:
         if checkpoint is None:
             raise KeyError(f"No checkpoint found for key={key!r}")
 
-        state = load_state(checkpoint)
+        async for event in self._holding(key, self._resume_root(key, allow_changed=allow_changed)):
+            yield event
 
-        if isinstance(state, OrchestratorState):
-            # Orchestrator calls self._tracer.end_run() inside _execute_plan_stream.
-            orchestrator, _tracer, _ = self._build_orchestrator(run_id=key)
-            async for event in orchestrator.resume_stream(state):
-                yield event
-        else:
-            agent, tracer = self._agent_for_state(state)
-            tracer.start_run(state.run_id, state.task)
-            try:
-                async for event in agent._resume_stream(state):
-                    yield event
-            finally:
-                tracer.end_run()
-
-    async def resume(self, key: str) -> dict:
+    async def resume(self, key: str, *, allow_changed: bool = False) -> dict:
         """
         Unified resume entry point — dispatches on the stored state kind:
           - orchestration → resume_orchestration
@@ -851,8 +1057,8 @@ class AgentRuntime:
             raise KeyError(f"No checkpoint found for key={key!r}")
 
         if isinstance(load_state(checkpoint), OrchestratorState):
-            return await self.resume_orchestration(key)
-        return await self.resume_agent(key)
+            return await self.resume_orchestration(key, allow_changed=allow_changed)
+        return await self.resume_agent(key, allow_changed=allow_changed)
 
     def _build_orchestrator(
         self,
@@ -866,7 +1072,7 @@ class AgentRuntime:
         classifier spending. When None, a fresh guard is created — the
         normal path for direct ``run_stream`` callers.
         """
-        from agents.base import BaseAgent
+        from harness.parking import plan_fingerprint
         from orchestrator.planner import EvalConfig, Orchestrator
 
         tracer = self._make_tracer()
@@ -880,19 +1086,7 @@ class AgentRuntime:
 
         # state lives in memory, not agents — instantiate fresh per run
         agents = {
-            agent_id: BaseAgent(
-                config=self._agent_registry.get(agent_id),
-                tools=self._tool_registry.get_subset(
-                    self._agent_registry.get(agent_id).allowed_tools
-                ),
-                memory=self._memory,
-                tracer=tracer,
-                guard=guard,
-                llm=self._llm,
-                checkpoint_store=self._checkpoint_store,
-                steering_source_factory=self._steering_source_factory,
-                approver=self._approver,
-            )
+            agent_id: self._new_agent(self._agent_registry.get(agent_id), tracer, guard)
             for agent_id in self._agent_registry.all_ids()
         }
 
@@ -911,6 +1105,7 @@ class AgentRuntime:
             checkpoint_store=self._checkpoint_store,
             run_id=run_id,
         )
+        orchestrator._park_tags = {"queue": self._queue, "pipeline": plan_fingerprint(agents)}
         return orchestrator, tracer, guard
 
     async def _classify(self, goal: str) -> str:
@@ -1138,9 +1333,11 @@ class AgentRuntime:
 
         orchestrator, tracer, guard = self._build_orchestrator()
         result: dict = {}
-        async for event in orchestrator.run_stream(goal):
+        async for event in self._orchestrated(orchestrator, orchestrator.run_stream(goal)):
             if event.type == EventType.DONE:
                 result = event.payload
+            elif event.type == EventType.PARKED and not event.parent_agent_id:
+                result = _parked(event)
         result["trace"] = tracer.dump()
         result["budget"] = guard.snapshot()
         return result
@@ -1170,7 +1367,7 @@ class AgentRuntime:
                         yield event
                     return
             orchestrator, _tracer, _guard = self._build_orchestrator(guard=guard)
-            async for event in orchestrator.run_stream(goal):
+            async for event in self._orchestrated(orchestrator, orchestrator.run_stream(goal)):
                 yield event
 
     async def run_with_plan_stream(self, plan: Plan, goal: str):
@@ -1190,7 +1387,9 @@ class AgentRuntime:
         """
         async with self._steering_lifecycle():
             orchestrator, _tracer, _guard = self._build_orchestrator()
-            async for event in orchestrator.run_with_plan_stream(plan, goal):
+            async for event in self._orchestrated(
+                orchestrator, orchestrator.run_with_plan_stream(plan, goal)
+            ):
                 yield event
 
     async def run_with_plan(self, plan: Plan, goal: str) -> dict:
@@ -1202,9 +1401,13 @@ class AgentRuntime:
 
         orchestrator, tracer, guard = self._build_orchestrator()
         result: dict = {}
-        async for event in orchestrator.run_with_plan_stream(plan, goal):
+        async for event in self._orchestrated(
+            orchestrator, orchestrator.run_with_plan_stream(plan, goal)
+        ):
             if event.type == EventType.DONE:
                 result = event.payload
+            elif event.type == EventType.PARKED and not event.parent_agent_id:
+                result = _parked(event)
         result["trace"] = tracer.dump()
         result["budget"] = guard.snapshot()
         return result

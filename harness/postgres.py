@@ -30,6 +30,7 @@ import uuid
 from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
+from harness.parking import parked_events
 from harness.persistent import SessionMessage, SessionState, _now
 from harness.runlog import RunInUse, fold
 
@@ -67,6 +68,11 @@ CREATE TABLE IF NOT EXISTS ah_parked (
 );
 CREATE INDEX IF NOT EXISTS ah_parked_until ON ah_parked (until) WHERE until IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ah_parked_event ON ah_parked (event) WHERE event IS NOT NULL;
+-- Every event a parked root (or a run below it) waits for.
+ALTER TABLE ah_parked ADD COLUMN IF NOT EXISTS events TEXT[];
+-- Which runtime's runs these are (AgentRuntime(queue=)): a worker reads only its own.
+ALTER TABLE ah_parked ADD COLUMN IF NOT EXISTS queue TEXT NOT NULL DEFAULT 'default';
+CREATE INDEX IF NOT EXISTS ah_parked_queue_until ON ah_parked (queue, until);
 CREATE TABLE IF NOT EXISTS ah_pause_requests (
     key TEXT PRIMARY KEY,
     at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -94,6 +100,13 @@ CREATE TABLE IF NOT EXISTS ah_session_messages (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ah_session_messages_session ON ah_session_messages (session_id, id);
+CREATE TABLE IF NOT EXISTS ah_background_tasks (
+    task_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    data TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS ah_background_tasks_session ON ah_background_tasks (session_id);
 """
 
 # Any constant works: it only keeps two processes from creating the tables at
@@ -234,15 +247,19 @@ class PostgresCheckpointStore(_Postgres):
         async with self._tx() as conn:
             await conn.execute(
                 """
-                INSERT INTO ah_parked (key, info, until, event, at) VALUES (%s, %s, %s, %s, now())
+                INSERT INTO ah_parked (key, info, until, event, events, queue, at)
+                VALUES (%s, %s, %s, %s, %s, %s, now())
                 ON CONFLICT (key) DO UPDATE SET info = EXCLUDED.info, until = EXCLUDED.until,
-                    event = EXCLUDED.event, at = now()
+                    event = EXCLUDED.event, events = EXCLUDED.events, queue = EXCLUDED.queue,
+                    at = now()
                 """,
                 (
                     run_id,
                     _dumps(info),
                     float(until) if isinstance(until, int | float) else None,
                     info.get("event"),
+                    parked_events(info) or None,
+                    str(info.get("queue") or "default"),
                 ),
             )
             await conn.execute("DELETE FROM ah_pause_requests WHERE key = %s", (run_id,))
@@ -252,17 +269,21 @@ class PostgresCheckpointStore(_Postgres):
             await conn.execute("DELETE FROM ah_parked WHERE key = %s", (run_id,))
             await conn.execute("DELETE FROM ah_pause_requests WHERE key = %s", (run_id,))
 
-    async def parked(self, *, due_by: float | None = None, event: str | None = None) -> list[dict]:
-        """Parked runs, oldest first: all, or those due by a time or waiting for an event."""
+    async def parked(
+        self, *, due_by: float | None = None, event: str | None = None, queue: str | None = None
+    ) -> list[dict]:
+        """Parked runs, oldest first: all, or those due by a time or waiting for an
+        event; only one queue's (``AgentRuntime(queue=)``) when given."""
         async with self._tx() as conn:
             cur = await conn.execute(
                 """
                 SELECT key, info, extract(epoch FROM at) FROM ah_parked
-                WHERE (%s::float8 IS NULL AND %s::text IS NULL)
-                   OR until <= %s::float8 OR event = %s::text
+                WHERE (%s::text IS NULL OR queue = %s::text)
+                  AND ((%s::float8 IS NULL AND %s::text IS NULL)
+                   OR until <= %s::float8 OR event = %s::text OR %s::text = ANY(events))
                 ORDER BY at
                 """,
-                (due_by, event, due_by, event),
+                (queue, queue, due_by, event, due_by, event, event),
             )
             rows = await cur.fetchall()
         return [{**json.loads(info), "key": key, "at": float(at)} for key, info, at in rows]
@@ -475,8 +496,39 @@ class PostgresSessionStore(_Postgres):
 
     async def delete(self, session_id: str) -> bool:
         async with self._tx() as conn:
+            await conn.execute(
+                "DELETE FROM ah_background_tasks WHERE session_id = %s", (session_id,)
+            )
             cur = await conn.execute("DELETE FROM ah_sessions WHERE session_id = %s", (session_id,))
             return cur.rowcount > 0
+
+    # Background task records (harness/background_tasks.py).
+    async def save_background_task(self, task: dict[str, Any]) -> None:
+        async with self._tx() as conn:
+            await conn.execute(
+                """
+                INSERT INTO ah_background_tasks (task_id, session_id, data, updated_at)
+                VALUES (%s, %s, %s, now())
+                ON CONFLICT (task_id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()
+                """,
+                (task["task_id"], task["session_id"], _dumps(task)),
+            )
+
+    async def load_background_task(self, task_id: str) -> dict[str, Any] | None:
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                "SELECT data FROM ah_background_tasks WHERE task_id = %s", (task_id,)
+            )
+            row = await cur.fetchone()
+        return json.loads(row[0]) if row else None
+
+    async def list_background_tasks(self, session_id: str | None = None) -> list[dict[str, Any]]:
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                "SELECT data FROM ah_background_tasks WHERE %s::text IS NULL OR session_id = %s",
+                (session_id, session_id),
+            )
+            return [json.loads(r[0]) for r in await cur.fetchall()]
 
     async def set_plan_mode(self, session_id: str, enabled: bool) -> SessionState:
         return await self._change(session_id, "plan_mode_enabled = %s", (bool(enabled),))
