@@ -104,9 +104,9 @@ class Api:
         return f"{self.name} answered {q}"
 
 
-def runtime(tmp_path, llm, *tools, hold=0.0, auto_wake=False, **config) -> AgentRuntime:
-    """Holding and the waker off unless a test is about them: these test parking."""
-    runtime_args = {"hold_parked_seconds": hold, "auto_wake": auto_wake}
+def runtime(tmp_path, llm, *tools, hold=0.0, **config) -> AgentRuntime:
+    """Holding off unless a test is about it: these test parking."""
+    runtime_args = {"hold_parked_seconds": hold}
     agents = AgentRegistry().register(
         AgentConfig(
             agent_id="a",

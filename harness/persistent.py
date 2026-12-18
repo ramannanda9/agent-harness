@@ -671,10 +671,9 @@ class PersistentAgentConfig:
     # sub-agent's own approver, or the terminal prompt.
     background_approvals: str = "chat"
     # Background tasks that park with a wake time this close are held in this
-    # process and resume by themselves; longer waits, and tasks a stopped
-    # process left, are resumed by a waker started on first use. No cron needed.
+    # process and resume by themselves; a longer wait resumes at the start of
+    # the session's next chat turn, or on signal / answer / wake_background_tasks.
     background_hold_seconds: float = 300.0
-    background_auto_wake: bool = True
     durable_signal_terms: tuple[str, ...] = (
         "remember",
         "don't forget",
@@ -736,7 +735,6 @@ class PersistentAgent:
             ),
             defer_approvals=self._config.background_approvals == "chat",
             hold_parked_seconds=self._config.background_hold_seconds,
-            auto_wake=self._config.background_auto_wake,
         )
         self._background.install_tools()
         self._plan_mode = PlanModeController(
@@ -841,10 +839,6 @@ class PersistentAgent:
                 )
         return pending
 
-    async def aclose(self) -> None:
-        """Stop the background-task waker. Parked tasks stay parked for the next process."""
-        await self._background.aclose()
-
     async def answer_background_task(
         self,
         session_id: str,
@@ -939,7 +933,6 @@ class PersistentAgent:
         active_session_token = self._active_session_id.set(session_id)
         run_id = run_id or str(uuid.uuid4())
         try:
-            await self._background.ensure_started()  # first use: recover, start the waker
             await self.wake_background_tasks(session_id=session_id)  # due waits, rate limits
             for pending in await self.pending_approvals(session_id):
                 yield BusEvent.approval_pending(

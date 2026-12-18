@@ -43,10 +43,11 @@ once. A run can park only if every run above it can (and it keeps a run log);
 otherwise a deferred approval is a rejection and a wait or a rate limit is an
 error, as before.
 
-**Nothing to schedule.** The runtime holds a short timed park in place (the call
-that started the run waits and continues), routes a signal or answer in the same
-process to the call holding the run, and starts its own waker for longer waits
-and for runs a stopped process left parked (``AgentRuntime(auto_wake=...)``).
+**The next caller resumes it.** A short timed park is held in place: the call
+that started the run waits and continues (``AgentRuntime(hold_parked_seconds=)``).
+Anything else ends the stream, and whoever calls next resumes it: ``signal``,
+``answer``, ``resume_stream``. ``wake_due`` / ``run_waker`` are opt-in, for
+resuming long waits on a schedule.
 """
 
 from __future__ import annotations

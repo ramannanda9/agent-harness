@@ -454,11 +454,6 @@ class AgentRuntime:
         # A run that parks with a wake time this close is held in place: the
         # call that started it waits and continues (0: never hold).
         hold_parked_seconds: float = 300.0,
-        # Start a waker for longer waits, and for runs a stopped process left
-        # parked, when the first run parks or finds parked runs. No cron needed.
-        auto_wake: bool = True,
-        # Where a run the waker resumed delivers its result: ``(ckp_id, result)``.
-        on_done: Callable[[str, dict[str, Any]], Any] | None = None,
     ) -> None:
         self._agent_registry = agent_registry
         self._tool_registry = tool_registry
@@ -498,16 +493,9 @@ class AgentRuntime:
         self._active: dict[str, Any] = {}
         self._draining = False  # set by drain(): run_waker stops resuming runs
         self._hold_parked_seconds = hold_parked_seconds
-        self._auto_wake = auto_wake
-        self._on_done = on_done
         # Runs held in place by the call that started them: key -> a future
         # resolved with (wake, decisions) by a signal or answer in this process.
         self._held: dict[str, asyncio.Future[Any]] = {}
-        self._waker: asyncio.Task[None] | None = None
-        # Set when a run parks, so a sleeping waker looks again (it may be due
-        # sooner than whatever the waker was sleeping until).
-        self._waker_nudge: asyncio.Event | None = None  # made in the waker's loop
-        self._looked_for_parked = False
 
     def _attach_budget(self, guard: Any) -> None:
         """Wire the per-run budget guard into every distinct LLM instance.
@@ -527,7 +515,6 @@ class AgentRuntime:
         runtime and use nullcontext for the latter so the wrapping is
         always safe.
         """
-        import contextlib
 
         f = self._steering_source_factory
         if f is not None and hasattr(f, "__aenter__") and hasattr(f, "__aexit__"):
@@ -695,7 +682,7 @@ class AgentRuntime:
         from harness.events import EventType
         from harness.runlog import RunInUse
 
-        await self._look_for_parked()
+        resumed_here = False
         while True:
             parked: dict[str, Any] | None = None
             try:
@@ -705,14 +692,16 @@ class AgentRuntime:
                         key = event.payload.get("ckp_id") or key
                     yield event
             except RunInUse:
-                return  # another worker resumed it first: it delivers the result
+                if resumed_here:
+                    return  # a waker resumed it first: the result goes to its on_done
+                raise
             if parked is None:
                 return
             woken = await self._hold(key, parked)
             if woken is None:
-                self._start_waker()
-                return
+                return  # parked: whoever calls next (signal, answer, resume) resumes it
             wake, decisions = woken
+            resumed_here = True
             stream = self._resume_root(key, wake=wake, decisions=decisions)
 
     async def _hold(self, key: str, parked: dict[str, Any]) -> tuple[Any, Any] | None:
@@ -747,39 +736,6 @@ class AgentRuntime:
             return False
         future.set_result((wake, decisions))
         return True
-
-    async def _look_for_parked(self) -> None:
-        """Once: if runs are parked already (a stopped process's), start the waker."""
-        from harness.parking import supports_parking
-
-        if self._looked_for_parked or not self._auto_wake:
-            return
-        self._looked_for_parked = True
-        store = self._checkpoint_store
-        if store is not None and supports_parking(store) and await store.parked():
-            self._start_waker()
-
-    def _start_waker(self) -> None:
-        from harness.parking import supports_parking
-
-        if not self._auto_wake or self._draining:
-            return
-        if not supports_parking(self._checkpoint_store):
-            return
-        if self._waker is None or self._waker.done():
-            self._waker = asyncio.get_running_loop().create_task(
-                self.run_waker(on_done=self._on_done)
-            )
-        elif self._waker_nudge is not None:
-            self._waker_nudge.set()
-
-    async def aclose(self) -> None:
-        """Stop the waker this runtime started (if any). Parked runs stay parked."""
-        waker, self._waker = self._waker, None
-        if waker is not None:
-            waker.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await waker
 
     # ── Parked runs (harness/parking.py) ──────────────────────────────────────
 
@@ -928,11 +884,16 @@ class AgentRuntime:
     ) -> None:
         """Resume parked runs as their time comes, until cancelled or drained.
 
-        The runtime starts one itself (``auto_wake``); call this only to run one
-        with ``auto_wake=False``. It looks for runs whose ``until`` has passed (a
-        wait, a rate limit's Retry-After) at least every ``interval`` seconds,
-        and sooner when one is due sooner, and resumes each as its own task, so
-        one long run doesn't hold up the rest. Safe on several workers: a run
+        Opt-in: nothing starts it. A run parks and its stream ends; whoever calls
+        next (``signal``, ``answer``, ``resume_stream``) resumes it, and a short
+        timed park is held in place by its caller. Run this only if you want
+        long timed waits resumed without being asked, as a task you own::
+
+            waker = asyncio.create_task(runtime.run_waker(on_done=deliver))
+
+        It looks for runs whose ``until`` has passed at least every ``interval``
+        seconds, and sooner when one is due sooner, and resumes each as its own
+        task, so one long run doesn't hold up the rest. Safe on several workers: a run
         one of them resumed is skipped by the others (its lease). ``drain()``
         stops it starting new resumes and pauses the ones it started.
 
@@ -942,7 +903,6 @@ class AgentRuntime:
         its result. It may be async; its errors are logged.
         """
         waking: dict[str, asyncio.Task[None]] = {}
-        nudge = self._waker_nudge = asyncio.Event()
 
         async def wake(entry: dict[str, Any], now: float) -> None:
             try:
@@ -974,9 +934,7 @@ class AgentRuntime:
                 if self._draining or key in waking or key in self._active or key in self._held:
                     continue
                 waking[key] = asyncio.create_task(wake(entry, now))
-            nudge.clear()
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(nudge.wait(), timeout=max(next_due, 0.01))
+            await asyncio.sleep(max(next_due, 0.01))
 
     async def _wake_each(self, entries: list[dict], wake: dict | None) -> dict[str, dict]:
         from harness.runlog import RunInUse

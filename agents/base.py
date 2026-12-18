@@ -513,6 +513,8 @@ class BaseAgent:
         self._ckp_id = self._checkpoint_key(run_id)
         if not self._resume_key:
             self._resume_key = self._ckp_id
+        # A parked run is stored; to check, once leased, it's still that one.
+        loaded = _without_memory(state.to_dict()) if state.parked is not None else None
         self._task = state.task
         if state.memory:
             self._working_memory = WorkingMemory.from_dict(state.memory, llm=self._llm)
@@ -583,6 +585,7 @@ class BaseAgent:
             else contextlib.nullcontext()
         )
         async with self._lease(), source_cm:
+            await self._still_current(loaded)
             store = self._checkpoint_store
             if supports_parking(store):
                 await store.unpark(self._ckp_id)  # resumed: no longer parked or paused
@@ -850,6 +853,29 @@ class BaseAgent:
         self._log = RunLog(store, self._ckp_id)
         if not fresh:
             await self._log.open()
+
+    async def _still_current(self, loaded: dict[str, Any] | None) -> None:
+        """Refuse to drive a parked run someone else resumed since it was read.
+
+        Two resumers (a held call and a signal, two workers) can both read a
+        parked run before either takes the lease. The lease stops the second
+        while the first drives it, but not after: it would then drive its stale
+        copy and repeat what the first did. So once leased, the stored state
+        must still be the parked one read; if the run finished or moved on,
+        step back. (Only parked runs: a state resumed from elsewhere, or one
+        never stored, is driven as given.)
+        """
+        if loaded is None:
+            return
+        from harness.runlog import RunInUse
+        from harness.runstate import load_state
+
+        store = self._checkpoint_store
+        if store is None or not self._checkpoint_resume_enabled:
+            return
+        stored = await store.read(self._ckp_id)
+        if stored is None or _without_memory(load_state(stored).to_dict()) != loaded:
+            raise RunInUse(self._ckp_id)
 
     def _lease(self):
         """Hold this run exclusively while driving it, if the store can."""
@@ -1833,6 +1859,10 @@ class BaseAgent:
 
 # Returned by _gate_action when the approver deferred: the run parks at APPROVE.
 _DEFERRED: Any = object()
+
+
+def _without_memory(state: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in state.items() if k != "memory"}
 
 
 def parked_result(agent_id: str, payload: dict) -> dict:

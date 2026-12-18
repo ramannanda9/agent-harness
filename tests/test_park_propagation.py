@@ -175,7 +175,6 @@ def runtime(store, llm, *tools, approver=None) -> AgentRuntime:
         llm=llm,
         checkpoint_store=store(),
         approver=approver,
-        auto_wake=False,
         hold_parked_seconds=0,
     )
 
@@ -362,7 +361,7 @@ def plan_runtime(store, llm, agents: dict[str, list], **runtime_args) -> AgentRu
         )
         for tool in agent_tools:
             tools.register(tool)
-    args = {"auto_wake": False, "hold_parked_seconds": 0} | runtime_args
+    args = {"hold_parked_seconds": 0} | runtime_args
     return AgentRuntime(
         agent_registry=registry,
         tool_registry=tools,
@@ -514,49 +513,118 @@ async def test_drain_lets_held_calls_return_parked(store):
     assert result["parked"]["reason"] == "rate_limited" and api.calls == 1
 
 
-async def test_the_runtime_starts_its_own_waker_for_longer_waits(store):
-    api = Api(retry="0.1")
-    delivered: dict = {}
-    llm = ScriptedLLM({"boss react.": react(call("api", q="x"))})
-    rt = single(
-        store,
-        llm,
-        api,
-        hold_parked_seconds=0,  # too far off to hold: the waker takes it
-        auto_wake=True,
-        on_done=lambda key, result: delivered.__setitem__(key, result),
-    )
-    try:
-        parked = await rt.run_agent("boss", "go")
-        assert parked["parked"]["reason"] == "rate_limited"
-        for _ in range(300):
-            if parked["ckp_id"] in delivered:
-                break
-            await asyncio.sleep(0.01)
-        assert delivered[parked["ckp_id"]]["answer"] == "api answered x"
-    finally:
-        await rt.aclose()
-
-
-async def test_a_new_process_wakes_what_a_stopped_one_left_parked(store):
+async def test_a_longer_wait_ends_parked_and_the_next_caller_resumes_it(store):
+    """Past the hold limit the stream ends; nothing runs in the background. The
+    next call (a CLI's --resume, a webhook, a later request) carries on."""
     api = Api(retry="0.1")
     llm = ScriptedLLM({"boss react.": react(call("api", q="x"))})
-    parked = await single(store, llm, api).run_agent("boss", "go")  # this process stops here
+    parked = await single(store, llm, api, hold_parked_seconds=0).run_agent("boss", "go")
+    assert parked["parked"]["reason"] == "rate_limited"
+    await asyncio.sleep(0.2)
+    assert api.calls == 1  # nobody resumed it
 
-    delivered: dict = {}
-    later = single(
-        store,
-        llm,
-        api,
-        auto_wake=True,
-        on_done=lambda key, result: delivered.__setitem__(key, result),
+    later = single(store, llm, api)  # say, a new process
+    events = [e async for e in later.resume_stream(parked["ckp_id"])]
+    assert events[-1].payload["answer"] == "api answered x" and api.calls == 2
+
+
+# ── Two resumers, one run ────────────────────────────────────────────────────
+
+
+async def test_a_resume_that_read_the_run_before_another_finished_it_doesnt_run_it_again(store):
+    """A reads the parked run; B resumes it to the end; A must not drive its stale copy."""
+    from harness.runlog import RunInUse
+
+    charge = Charge()
+    llm = ScriptedLLM({"boss react.": react(call("wait", seconds=1), call("charge", amount=3))})
+    rt = single(store, llm, WaitTool(), charge)
+    parked = await rt.run_agent("boss", "pay")
+    key = parked["ckp_id"]
+
+    late = single(store, llm, WaitTool(), charge)._resume_root(key, wake={"at": time.time() + 5})
+    await late.__anext__()  # read the parked state, not yet leased
+    done = await single(store, llm, WaitTool(), charge).resume_agent(key)
+    assert done["answer"] == "charged 3" and charge.charges == [3]
+
+    with pytest.raises(RunInUse):
+        async for _ in late:
+            pass
+    assert charge.charges == [3]  # not charged twice
+
+
+async def test_two_resumers_of_a_plan_run_it_once(store):
+    from orchestrator.planner import Plan, Task
+
+    first, second = Api("first", refusals=0), Api("second", refusals=0)
+    llm = ScriptedLLM(
+        {
+            "waiter react.": react(call("wait", seconds=1)),
+            "afterwards react.": react(call("second", q="b")),
+            "synthesis agent": synthesize,
+        }
     )
+    agents = {"waiter": [WaitTool()], "afterwards": [second]}
+    plan = Plan([Task("t1", "waiter", "wait"), Task("t2", "afterwards", "go", depends_on=["t1"])])
+    parked = await plan_runtime(store, llm, agents).run_with_plan(plan, "go")
+    key = parked["ckp_id"]
+
+    a, b = plan_runtime(store, llm, agents), plan_runtime(store, llm, agents)
+    wake = {"at": time.time() + 5}
+    results = await asyncio.gather(
+        _collect_or_in_use(a._resume_root(key, wake=wake)),
+        _collect_or_in_use(b._resume_root(key, wake=wake)),
+    )
+    assert sorted(r.get("in_use", False) for r in results) == [False, True]
+    assert second.calls == 1 and first.calls == 0  # the second task ran once
+
+
+async def _collect_or_in_use(stream) -> dict:
+    from harness.runlog import RunInUse
+    from harness.runtime import _collect
+
     try:
-        await later.run_agent("boss", "anything")  # its first run finds the parked one
-        for _ in range(300):
-            if parked["ckp_id"] in delivered:
-                break
-            await asyncio.sleep(0.01)
-        assert delivered[parked["ckp_id"]]["answer"] == "api answered x"
-    finally:
-        await later.aclose()
+        return await _collect(stream)
+    except RunInUse:
+        return {"in_use": True}
+
+
+async def test_a_stale_plan_resume_steps_back(store):
+    """A read the parked plan; B resumed it to the end; A's copy must not run."""
+    from harness.runlog import RunInUse
+    from harness.runstate import load_state
+    from orchestrator.planner import Plan, Task
+
+    second = Api("second", refusals=0)
+    llm = ScriptedLLM(
+        {
+            "waiter react.": react(call("wait", seconds=1)),
+            "afterwards react.": react(call("second", q="b")),
+            "synthesis agent": synthesize,
+        }
+    )
+    agents = {"waiter": [WaitTool()], "afterwards": [second]}
+    plan = Plan([Task("t1", "waiter", "wait"), Task("t2", "afterwards", "go", depends_on=["t1"])])
+    rt = plan_runtime(store, llm, agents)
+    parked = await rt.run_with_plan(plan, "go")
+    stale = load_state(await rt._checkpoint_store.read(parked["ckp_id"]))
+
+    await plan_runtime(store, llm, agents).resume(parked["ckp_id"])
+    assert second.calls == 1
+    orchestrator, _, _ = plan_runtime(store, llm, agents)._build_orchestrator(
+        run_id=parked["ckp_id"]
+    )
+    with pytest.raises(RunInUse):
+        async for _ in orchestrator.resume_stream(stale):
+            pass
+    assert second.calls == 1
+
+
+async def test_an_explicit_resume_that_loses_the_race_says_so(store):
+    from harness.runlog import RunInUse
+
+    llm = ScriptedLLM({"boss react.": react(call("wait", event="e"))})
+    rt = single(store, llm, WaitTool())
+    parked = await rt.run_agent("boss", "go")
+    async with rt._checkpoint_store.lease(parked["ckp_id"]):  # another worker drives it
+        with pytest.raises(RunInUse):
+            await single(store, llm, WaitTool()).resume_agent(parked["ckp_id"])

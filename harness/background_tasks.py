@@ -23,7 +23,6 @@ process, and an approval in it blocks.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import dataclasses
 import logging
 import os
@@ -103,7 +102,6 @@ class BackgroundTaskManager:
         session_message_factory: Callable[[str], Any],
         defer_approvals: bool = False,
         hold_parked_seconds: float = 300.0,
-        auto_wake: bool = True,
     ) -> None:
         self._coordinator = coordinator
         self._session_store = session_store
@@ -113,14 +111,9 @@ class BackgroundTaskManager:
         # Park a task's gated calls for the person instead of asking the
         # sub-agent's approver (PersistentAgentConfig.background_approvals).
         self._defer_approvals = defer_approvals
-        # Nothing to schedule (harness/parking.py): a short timed park is held
-        # in this process; a waker (started on first use, and when a task parks
-        # for longer) resumes the rest, and picks up a stopped process's tasks.
+        # A short timed park is held in this process and resumes by itself; a
+        # longer one waits for whoever calls next (a chat turn, signal, answer).
         self._hold_parked_seconds = hold_parked_seconds
-        self._auto_wake = auto_wake
-        self._waker: asyncio.Task[None] | None = None
-        self._waker_nudge: asyncio.Event | None = None
-        self._started = False
         self._kept = all(callable(getattr(session_store, n, None)) for n in _STORE_METHODS)
         self._tasks: dict[str, BackgroundTaskState] = {}  # when the store can't keep them
         self._handles: dict[str, asyncio.Task[None]] = {}
@@ -169,7 +162,6 @@ class BackgroundTaskManager:
         agent = find_agent(self._coordinator, agent_id)
         if agent is None or agent is self._coordinator:
             raise ValueError(f"unknown sub-agent {agent_id!r}")
-        await self.ensure_started()
         await self._use_session(session_id)
         task_id = f"bg_{uuid.uuid4().hex[:12]}"
         worker = self._worker(agent)
@@ -423,10 +415,10 @@ class BackgroundTaskManager:
                 task.error = last_error or "sub-agent stream ended without TASK_DONE"
         await self._save(task)
 
-    # ── Waking without a schedule ─────────────────────────────────────────────
+    # ── Holding a short park ──────────────────────────────────────────────────
 
     async def _after_park(self, task: BackgroundTaskState) -> None:
-        """Hold a short timed park here; leave a longer one to the waker."""
+        """Hold a short timed park here; a longer one waits for the next caller."""
         until = (task.parked or {}).get("until")
         reason = (task.parked or {}).get("reason")
         if (
@@ -435,7 +427,6 @@ class BackgroundTaskManager:
             or not isinstance(until, int | float)
             or until - time.time() > self._hold_parked_seconds
         ):
-            self._start_waker()
             return
         await asyncio.sleep(max(until - time.time(), 0.0))
         current = await self._get(task.task_id)
@@ -445,51 +436,6 @@ class BackgroundTaskManager:
             await self._resume(current, wake={"at": time.time()})
         except ValueError:
             logger.warning("couldn't resume background task %s", task.task_id, exc_info=True)
-
-    async def ensure_started(self) -> None:
-        """Once per process: pick up tasks a stopped process left, and start the
-        waker if any task is parked. PersistentAgent calls this on first use."""
-        if self._started:
-            return
-        self._started = True
-        if not self._auto_wake:
-            return
-        await self.recover()
-        if any(t.status == "parked" for t in await self._all()):
-            self._start_waker()
-
-    def _start_waker(self) -> None:
-        if not self._auto_wake:
-            return
-        if self._waker is None or self._waker.done():
-            self._waker = asyncio.get_running_loop().create_task(self._wake_loop())
-        elif self._waker_nudge is not None:
-            self._waker_nudge.set()
-
-    async def _wake_loop(self, interval: float = 15.0) -> None:
-        nudge = self._waker_nudge = asyncio.Event()
-        while True:
-            now = time.time()
-            next_due = interval
-            try:
-                await self.wake_due(now)
-                for t in await self._all():
-                    until = (t.parked or {}).get("until")
-                    if t.status == "parked" and isinstance(until, int | float) and until > now:
-                        next_due = min(next_due, until - now)
-            except Exception:  # noqa: BLE001 - a store hiccup: try again next tick
-                logger.exception("waking background tasks failed")
-            nudge.clear()
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(nudge.wait(), timeout=max(next_due, 0.01))
-
-    async def aclose(self) -> None:
-        """Stop the waker (parked tasks stay parked, for the next process)."""
-        waker, self._waker = self._waker, None
-        if waker is not None:
-            waker.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await waker
 
     # ── Tools ─────────────────────────────────────────────────────────────────
 

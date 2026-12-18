@@ -1145,22 +1145,25 @@ below it, and with every approval below it. `wake_due`, `signal`, `answer` and
 come parks again at once. A sub-agent with no checkpoint store uses its
 parent's, so it can park and resume.
 
-**Nothing to schedule.** By default the runtime does the waking itself:
+**Who resumes a parked run: the next caller.** Nothing runs in the background.
 
 - **Short waits are held in place.** A park with a wake time within
   `AgentRuntime(hold_parked_seconds=300)` (a rate limit's `Retry-After`, a
   short wait) is waited on by the call that started the run, which then
   continues to the answer: `run_agent` returns the result, a stream goes on
   past `PARKED` and `RESUMED`. The run is parked meanwhile, so if the process
-  stops, another resumes it. A `signal` or `answer` in the same process reaches
-  the held call.
-- **Longer waits get a waker.** The runtime starts one when a run parks for
-  longer, or when its first run finds runs a stopped process left parked
-  (`auto_wake=True`). Results of runs it resumes go to
-  `AgentRuntime(on_done=lambda ckp_id, result: ...)`, since their caller was
-  told "parked". `await runtime.aclose()` stops it.
-- **Background tasks do the same** (`PersistentAgentConfig.background_hold_seconds`,
-  `background_auto_wake`), and pick up a stopped process's tasks on first use.
+  stops, the next resume picks it up. A `signal` or `answer` in the same
+  process reaches the held call. `hold_parked_seconds=0` never holds.
+- **Anything else ends the stream** with `PARKED`, and the run waits for
+  whoever calls next: `signal(event)` from a webhook, `answer(...)` for an
+  approval, or `resume_stream(key)` / `--resume <key>` from a CLI or a later
+  request, which carries on from the parked state.
+- **Background tasks** hold short parks the same way
+  (`PersistentAgentConfig.background_hold_seconds`); a longer one resumes at
+  the start of the session's next chat turn, or on signal / answer.
+- **Two resumers, one run.** If two callers resume the same parked run, the
+  lease lets one drive it; the other gets `RunInUse`, and a resumer that read
+  the run before the first finished it steps back rather than repeat it.
 
 **Pause.** `await runtime.pause(ckp_id)` from any process, or `agent.pause()`
 in process. The run parks after its current phase (a tool already running
@@ -1181,11 +1184,11 @@ Anything else the agent calls can park the run too, by raising
 `ParkRun(until=..., event=..., reason=...)`: for example, a model client that
 stops at a spend cap or outside business hours.
 
-**Waking by hand.** With `auto_wake=False`, run the waker yourself
-(`asyncio.create_task(runtime.run_waker(on_done=...))`), or call
-`await runtime.wake_due()` from cron. The waker resumes each run as its time
-comes, each as its own task; it's safe on several workers, because a run's
-lease lets only one of them resume it, and `drain()` stops it.
+**Resuming long waits on a schedule (opt-in).** To have runs whose time came
+resumed without being asked, call `await runtime.wake_due()` from cron, or run
+`asyncio.create_task(runtime.run_waker(on_done=deliver))` in a worker. Results
+go to `on_done(ckp_id, result)`, since their caller was told "parked". It's
+safe on several workers: a run's lease lets only one resume it.
 
 **Drain on shutdown.** `runtime.running()` lists the agent runs this runtime is
 driving; `await runtime.drain(timeout=30)` pauses them all and returns once
@@ -1252,8 +1255,8 @@ its task can also park and survive a restart:
 ```python
 await app.answer_background_task(session_id, task_id, approval_id, approved=True)
 await app.signal_background_tasks("payment_received", {"order": 42})
-await app.wake_background_tasks()      # done for you unless background_auto_wake=False
-await app.recover_background_tasks()   # done for you on first use
+await app.wake_background_tasks()      # each chat turn wakes its own session's
+await app.recover_background_tasks()   # when a worker starts
 ```
 
 - **Approved by the person in the chat.** By default
