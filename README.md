@@ -16,11 +16,12 @@ pip install -e ".[lance,redis,dev]"                  # LanceDB + Redis durable m
 pip install -e ".[mcp]"                              # MCP tool adapter
 pip install -e ".[otel]"                             # OpenTelemetry tracing
 pip install -e ".[acp]"                              # serve agents to editors (ACP)
+pip install -e ".[tui]"                              # terminal client for ACP agents
 ```
 
 The core package has no runtime dependencies. The `openai`, `http`, `lance`,
-`redis`, `anthropic`, `mcp`, `otel`, and `acp` extras pull in heavier libs only
-if you opt in.
+`redis`, `anthropic`, `mcp`, `otel`, `acp`, and `tui` extras pull in heavier
+libs only if you opt in.
 
 ## Quickstart
 
@@ -1378,8 +1379,17 @@ yielding it, for wiring that owns MCP connections).
 
 ```bash
 pip install -e ".[acp]"
-python -m harness.acp examples.acp_agent:build_agent   # what a client runs
+agent-harness serve                          # the built-in agent: what a client runs
+agent-harness serve myapp.wiring:build_agent # your own agent
 ```
+
+`python -m harness.acp module:attr` is the same server without the CLI.
+
+The built-in agent (`harness.default_agent`, a starting point to copy) picks
+its model with `--provider` (or `AH_PROVIDER`): `anthropic` (default) or
+`openai` with an API key, or `openai-codex` / `claude-code` with your own login
+from `agent-harness login …`, for running it yourself. Anything you ship to
+other people should use an API key. `--model` (or `AH_MODEL`) picks the model.
 
 In Zed, add it under `agent_servers` in `settings.json`:
 
@@ -1387,12 +1397,15 @@ In Zed, add it under `agent_servers` in `settings.json`:
 "agent_servers": {
   "agent-harness": {
     "type": "custom",
-    "command": "python",
-    "args": ["-m", "harness.acp", "examples.acp_agent:build_agent"],
+    "command": "agent-harness",
+    "args": ["serve"],
     "env": {"ANTHROPIC_API_KEY": "..."}
   }
 }
 ```
+
+Give the full path to `agent-harness` if Zed doesn't see your shell's PATH
+(a virtualenv or pyenv).
 
 What the client sees:
 
@@ -1414,6 +1427,9 @@ that know the harness can call the `_harness/steer` extension directly.
 
 Notes:
 
+- The answer streams as it is written: the server turns on the coordinator's
+  `stream_tokens` (only its own mapper reads the token events). `--no-stream`,
+  or `HarnessAcpAgent(app, stream_answer=False)`, sends it whole at the end.
 - Anything that writes to stdout while the agent serves (a tool's `print`, a
   library, a subprocess) goes to stderr instead: stdout carries the protocol.
 - One turn runs at a time: a prompt for another session waits for the running
@@ -1421,6 +1437,49 @@ Notes:
 - An agent built with its own `approver=` keeps it; the client is asked only
   where nothing else would answer. `PersistentAgent(plan_approver=...)` does
   the same for plan approval in your own frontend.
+
+### The terminal client
+
+`agent-harness chat` is a full-screen terminal client for any ACP agent. It
+starts the agent as its own process, so the window only draws and the agent
+only works:
+
+```bash
+pip install -e ".[tui]"
+agent-harness chat                                  # the built-in agent
+agent-harness chat --provider claude-code           # with your Claude Code login
+agent-harness chat --session <id>                   # reopen a session
+agent-harness chat myapp.wiring:build_agent         # your own agent
+agent-harness chat --command "other-agent --acp"    # any ACP agent
+```
+
+`python -m harness.tui` is the same client without the CLI.
+
+What you see, top to bottom:
+
+- the conversation, which sticks to the bottom as it grows: `›` your
+  messages, dim `∴` thoughts (sub-agents labelled), the answer as markdown;
+- one row per tool call: `⏺` running, `✓` done, `✗` failed or rejected, with
+  its output folded underneath (click a row, or ctrl+o for all);
+- when the agent asks, a bar with numbered options (`1` allow once … `4`
+  reject; `y` / `n` work too; Esc declines);
+- the input box, and a status line with the session, mode, context use and
+  how long the turn has been working.
+
+| Key | Does |
+|---|---|
+| Enter / ctrl+j | send / new line |
+| ↑ ↓ | previous / next message you sent |
+| Tab | complete a slash command |
+| Esc | decline the question shown, else cancel the turn |
+| shift+tab | plan mode on / off |
+| ctrl+o / ctrl+t | expand all tool rows / hide thoughts |
+| ctrl+c | quit |
+
+A message sent while the agent works is shown as `↳ …` and steers the
+running turn. `/new` starts a session and `/switch <id>` opens one; every
+other slash command goes to the agent. The existing
+`examples/persistent_agent_demo.py` and `ConsoleRenderer` are unchanged.
 
 ## Console rendering
 

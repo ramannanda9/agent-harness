@@ -17,6 +17,9 @@ from harness.llm.auth import (
 from harness.tool_policy import ToolPolicyStore, default_policy_file
 
 PROVIDERS = ["openai-codex", "claude-code"]
+# Model providers the default agent (harness.default_agent) can use.
+AGENT_PROVIDERS = ["anthropic", "openai", "openai-codex", "claude-code"]
+DEFAULT_AGENT = "harness.default_agent:build_agent"
 
 
 def main() -> int:
@@ -45,6 +48,20 @@ def main() -> int:
     policy_revoke.add_argument("--policy-file", default=str(default_policy_file()))
     policy_clear = policy_sub.add_parser("clear", help="remove all policy rules")
     policy_clear.add_argument("--policy-file", default=str(default_policy_file()))
+
+    chat = sub.add_parser("chat", help="chat with an agent in the terminal")
+    _agent_arguments(chat)
+    chat.add_argument("--session", help="reopen a session by id")
+    chat.add_argument(
+        "--command",
+        dest="command_line",
+        help="run this ACP agent command instead of a harness agent",
+    )
+    chat.add_argument("--cwd", help="working directory reported to the agent")
+
+    serve = sub.add_parser("serve", help="serve an agent on stdio for Zed and other ACP clients")
+    _agent_arguments(serve)
+    serve.add_argument("--name", default="agent-harness", help="agent name shown to clients")
 
     trace = sub.add_parser("trace", help="view or replay a recorded run trace")
     trace_sub = trace.add_subparsers(dest="trace_command", required=True)
@@ -84,6 +101,8 @@ def main() -> int:
                 return _policy_revoke(path, args.rule_id)
             if args.policy_command == "clear":
                 return _policy_clear(path)
+        if args.command in ("chat", "serve"):
+            return _run_agent_command(args)
         if args.command == "trace":
             if args.trace_command == "view":
                 from harness.trace_viewer import serve
@@ -99,6 +118,57 @@ def main() -> int:
         return 1
     parser.error("unsupported command")
     return 2
+
+
+def _agent_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "target",
+        nargs="?",
+        default=DEFAULT_AGENT,
+        help="module:attribute giving a PersistentAgent (default: the built-in agent)",
+    )
+    parser.add_argument(
+        "--provider",
+        choices=AGENT_PROVIDERS,
+        help="model provider for the built-in agent (sets AH_PROVIDER; default anthropic)",
+    )
+    parser.add_argument("--model", help="model name for that provider (sets AH_MODEL)")
+    parser.add_argument(
+        "--no-stream", action="store_true", help="send the answer whole when the turn ends"
+    )
+
+
+def _run_agent_command(args: argparse.Namespace) -> int:
+    # The agent reads these when it builds; chat's agent process inherits them.
+    if args.provider:
+        os.environ["AH_PROVIDER"] = args.provider
+    if args.model:
+        os.environ["AH_MODEL"] = args.model
+    extra = "tui" if args.command == "chat" else "acp"
+    try:
+        if args.command == "chat":
+            import shlex
+
+            from harness.tui.app import HarnessTui, spawn
+
+            command = (
+                shlex.split(args.command_line)
+                if args.command_line
+                else [sys.executable, "-m", "harness.acp", args.target]
+                + (["--no-stream"] if args.no_stream else [])
+            )
+            HarnessTui(spawn(command, cwd=args.cwd), session_id=args.session, cwd=args.cwd).run()
+            return 0
+        from harness.acp.__main__ import main as serve_main
+    except ImportError as exc:
+        print(
+            f"agent-harness {args.command} needs the [{extra}] extra ({exc.name} is missing): "
+            f"pip install 'react-agent-harness[{extra}]'",
+            file=sys.stderr,
+        )
+        return 2
+    serve_main([args.target, "--name", args.name] + (["--no-stream"] if args.no_stream else []))
+    return 0
 
 
 async def _login_openai_codex(path: Path) -> int:

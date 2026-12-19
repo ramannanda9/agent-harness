@@ -31,6 +31,7 @@ import contextlib
 import importlib.metadata
 import logging
 import os
+import re
 import uuid
 from typing import Any, Literal
 
@@ -66,7 +67,14 @@ _PLAN_APPROVE, _PLAN_REJECT = "approve_plan", "reject_plan"
 class HarnessAcpAgent:
     """An ACP agent backed by a ``PersistentAgent``. Serve it with :func:`serve`."""
 
-    def __init__(self, app: PersistentAgent, *, name: str = "agent-harness") -> None:
+    def __init__(
+        self, app: PersistentAgent, *, name: str = "agent-harness", stream_answer: bool = True
+    ) -> None:
+        """``stream_answer`` turns on the coordinator's ``stream_tokens``, so the
+        answer reaches the client as it is written; pass False to send it whole
+        when the turn ends. Token events go only to this server's mapper."""
+        if stream_answer:
+            app._coordinator.config.stream_tokens = True
         self._app = app
         self._name = name
         self._conn: Any = None
@@ -215,7 +223,13 @@ class HarnessAcpAgent:
                 return False
             reply = result.text
         if reply:
-            await self._send(session_id, schema.AgentMessageChunk(content=text_block(reply)))
+            await self._send(
+                session_id,
+                schema.AgentMessageChunk(
+                    content=text_block(_as_plain_text(reply)),
+                    field_meta={"harness": {"command": command}},
+                ),
+            )
         if command == "/plan":
             mode = "plan" if await self._app.plan_mode_enabled(session_id) else "default"
             await self._send(session_id, schema.CurrentModeUpdate(current_mode_id=mode))
@@ -347,6 +361,18 @@ class HarnessAcpAgent:
         task = asyncio.create_task(later())
         self._background.add(task)
         task.add_done_callback(self._background.discard)
+
+
+def _as_plain_text(reply: str) -> str:
+    """A command's reply is plain text with aligned columns; clients draw
+    messages as Markdown, which would join its lines. Several lines go out
+    as a text block, with a fence longer than any backtick run inside."""
+    reply = reply.rstrip()
+    if "\n" not in reply:
+        return reply
+    longest = max((len(run) for run in re.findall(r"`+", reply)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return f"{fence}text\n{reply}\n{fence}"
 
 
 def _version() -> str:
