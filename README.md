@@ -1379,13 +1379,17 @@ yielding it, for wiring that owns MCP connections).
 
 ```bash
 pip install -e ".[acp]"
-python -m harness.acp examples.acp_agent:build_agent   # what a client runs
+agent-harness serve                          # the built-in agent: what a client runs
+agent-harness serve myapp.wiring:build_agent # your own agent
 ```
 
-The example picks its model with `AH_PROVIDER`: `anthropic` (default) or
+`python -m harness.acp module:attr` is the same server without the CLI.
+
+The built-in agent (`harness.default_agent`, a starting point to copy) picks
+its model with `--provider` (or `AH_PROVIDER`): `anthropic` (default) or
 `openai` with an API key, or `openai-codex` / `claude-code` with your own login
-from `python -m harness.cli login …`, for running it yourself. Anything you ship
-to other people should use an API key.
+from `agent-harness login …`, for running it yourself. Anything you ship to
+other people should use an API key. `--model` (or `AH_MODEL`) picks the model.
 
 In Zed, add it under `agent_servers` in `settings.json`:
 
@@ -1393,12 +1397,15 @@ In Zed, add it under `agent_servers` in `settings.json`:
 "agent_servers": {
   "agent-harness": {
     "type": "custom",
-    "command": "python",
-    "args": ["-m", "harness.acp", "examples.acp_agent:build_agent"],
+    "command": "agent-harness",
+    "args": ["serve"],
     "env": {"ANTHROPIC_API_KEY": "..."}
   }
 }
 ```
+
+Give the full path to `agent-harness` if Zed doesn't see your shell's PATH
+(a virtualenv or pyenv).
 
 What the client sees:
 
@@ -1430,16 +1437,20 @@ Notes:
 
 ### The terminal client
 
-`harness.tui` is a full-screen terminal client for any ACP agent. It starts the
-agent as its own process (`python -m harness.acp …`), so the window only draws
-and the agent only works:
+`agent-harness chat` is a full-screen terminal client for any ACP agent. It
+starts the agent as its own process, so the window only draws and the agent
+only works:
 
 ```bash
 pip install -e ".[tui]"
-python -m harness.tui examples.acp_agent:build_agent
-python -m harness.tui examples.acp_agent:build_agent --session <id>   # reopen one
-python -m harness.tui --command "other-agent --acp"                  # any ACP agent
+agent-harness chat                                  # the built-in agent
+agent-harness chat --provider claude-code           # with your Claude Code login
+agent-harness chat --session <id>                   # reopen a session
+agent-harness chat myapp.wiring:build_agent         # your own agent
+agent-harness chat --command "other-agent --acp"    # any ACP agent
 ```
+
+`python -m harness.tui` is the same client without the CLI.
 
 What you see, top to bottom:
 
