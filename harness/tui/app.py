@@ -64,6 +64,21 @@ _PLAN_MARKS = {"pending": "☐", "in_progress": "◐", "completed": "☑"}
 _SEVERITY = {"info": "cyan", "warning": "yellow", "error": "red"}
 
 
+def _tokens(n: int) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.3g}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.3g}k"
+    return str(n)
+
+
+def context_label(used: int, size: int) -> str:
+    """``context 4.2k / 1M (0.4%)``: counts, so a large window never reads 0%."""
+    share = 100 * used / size
+    percent = f"{share:.1f}%" if share < 10 else f"{share:.0f}%"
+    return f"context {_tokens(used)} / {_tokens(size)} ({percent})"
+
+
 def spawn(command: list[str], cwd: str | None = None, log: str | None = None) -> Connector:
     """Connector that starts the agent as a subprocess, as an editor would.
 
@@ -485,7 +500,7 @@ class HarnessTui(App[None]):
             parts = [f"session {c.session_id[:8]}" if c.session_id else "connecting…"]
             parts.append(f"{c.mode} mode" + (" (shift+tab)" if "plan" in c.modes else ""))
             if c.usage and c.usage[1]:
-                parts.append(f"context {100 * c.usage[0] / c.usage[1]:.0f}%")
+                parts.append(context_label(*c.usage))
             if self.busy:
                 parts.append(f"working {time.monotonic() - self._started:.0f}s · esc cancels")
             self.query_one("#status", Static).update(" · ".join(parts))

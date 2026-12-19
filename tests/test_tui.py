@@ -351,3 +351,11 @@ async def test_an_agent_that_fails_to_start_points_at_its_log(tmp_path):
         await until(pilot, lambda: any("failed" in n for n in texts(app, "notice")), timeout=30)
         assert str(log) in " ".join(texts(app, "notice"))
     assert "No module named 'no_such_module'" in log.read_text()
+
+
+def test_context_label_never_rounds_a_large_window_to_zero():
+    from harness.tui.app import context_label
+
+    assert context_label(4_200, 1_000_000) == "context 4.2k / 1M (0.4%)"
+    assert context_label(150_000, 200_000) == "context 150k / 200k (75%)"
+    assert context_label(900, 8_000) == "context 900 / 8k (11%)"
