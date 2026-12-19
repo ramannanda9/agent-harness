@@ -393,6 +393,13 @@ def _check_pipeline(
         raise PipelineChanged(key)
 
 
+def _run_status(
+    tags: dict[str, Any], run_id: str, agent_id: str, goal: str, explicit: bool
+) -> dict[str, Any]:
+    """What a root run is indexed under while it runs (harness/parking.py)."""
+    return {**tags, "run_id": run_id, "agent_id": agent_id, "goal": goal, "explicit": explicit}
+
+
 async def _collect(stream: AsyncIterator[Any]) -> dict:
     """Drain a root run's events into its result: the answer, an error, or parked."""
     from harness.events import EventType
@@ -557,9 +564,11 @@ class AgentRuntime:
         run_id: str,
         *,
         guard: BudgetGuard | None = None,
+        explicit: bool = False,
     ):
         """
         Internal: run a single agent using a pre-built tracer.
+        ``explicit``: the caller chose ``run_id`` (see ``_begin``).
         The caller is responsible for tracer.start_run() / tracer.end_run().
 
         ``guard`` lets dispatch / run_routed reuse the guard that already
@@ -577,12 +586,21 @@ class AgentRuntime:
         from harness.events import EventType
         from harness.utils import fire
 
+        key = agent._checkpoint_key(run_id)
         final_result: dict | None = None
-        async for event in self._holding(
-            agent._checkpoint_key(run_id),
-            self._tracked(agent, run_id, agent.run_stream(task, run_id=run_id)),
+        async for event in self._begin(
+            agent,
+            key,
+            run_id,
+            agent_id,
+            task,
+            explicit,
+            lambda: self._holding(
+                key, self._tracked(agent, run_id, agent.run_stream(task, run_id=run_id))
+            ),
+            EventType.TASK_DONE,
         ):
-            if event.type == EventType.TASK_DONE:
+            if event.type == EventType.TASK_DONE and not event.payload.get("replayed"):
                 final_result = event.payload
             yield event
 
@@ -643,6 +661,49 @@ class AgentRuntime:
             )
         )
 
+    async def _entry(self, key: str) -> dict[str, Any] | None:
+        """A run's index entry, if the store keeps one."""
+        entry_of = getattr(self._checkpoint_store, "entry", None)
+        return await entry_of(key) if callable(entry_of) else None
+
+    async def _begin(
+        self,
+        runner: Any,
+        key: str,
+        run_id: str,
+        agent_id: str,
+        goal: str,
+        explicit: bool,
+        start: Any,
+        done_type: Any,
+    ) -> AsyncIterator[BusEvent]:
+        """A root run's start: start it, continue it, or give back its answer.
+
+        Without an explicit ``run_id`` it always starts. With one, the id says
+        which work this is: a run that parked, crashed or failed continues from
+        its log; one that finished gives back its kept result (``"replayed":
+        True``); the same id with another goal raises ``RunIdConflict``. A run
+        live elsewhere raises ``RunInUse``, from its lease.
+        """
+        from harness.events import BusEvent
+        from harness.parking import DONE, RunIdConflict
+
+        entry = await self._entry(key) if explicit else None
+        if entry is not None and entry.get("goal", goal) != goal:
+            raise RunIdConflict(key)
+        if entry is not None and entry.get("reason") == DONE:
+            result = {**(entry.get("result") or {}), "replayed": True}
+            yield BusEvent(type=done_type, agent_id=agent_id, payload=result)
+            return
+        store = self._checkpoint_store
+        if entry is not None and store is not None and await store.read(key) is not None:
+            async for event in self._holding(key, self._resume_root(key)):
+                yield event
+            return
+        runner._run_status = _run_status(runner._park_tags, run_id, agent_id, goal, explicit)
+        async for event in start():
+            yield event
+
     async def _resume_root(
         self,
         key: str,
@@ -664,10 +725,17 @@ class AgentRuntime:
         if checkpoint is None:
             raise KeyError(f"No checkpoint found for key={key!r}")
         state = load_state(checkpoint)
+        entry = await self._entry(key)
+        # A crashed run has no parked state; its running entry has the pipeline.
+        recorded = state.parked if state.parked is not None else entry
+        explicit = bool((entry or {}).get("explicit"))
         if isinstance(state, OrchestratorState):
             # The orchestrator ends its own trace inside _execute_plan_stream.
             orchestrator, _tracer, _ = self._build_orchestrator(run_id=key)
-            _check_pipeline(key, state.parked, orchestrator._park_tags, allow_changed)
+            _check_pipeline(key, recorded, orchestrator._park_tags, allow_changed)
+            orchestrator._run_status = _run_status(
+                orchestrator._park_tags, key, "orchestrator", state.goal, explicit
+            )
             orchestrator._decisions = dict(decisions or {})
             orchestrator._wake = wake
             async for event in self._tracked_key(
@@ -676,7 +744,10 @@ class AgentRuntime:
                 yield event
             return
         agent, tracer = self._agent_for_state(state)
-        _check_pipeline(key, state.parked, agent._park_tags, allow_changed)
+        _check_pipeline(key, recorded, agent._park_tags, allow_changed)
+        agent._run_status = _run_status(
+            agent._park_tags, state.run_id, state.agent_id, state.task, explicit
+        )
         agent._decisions = dict(decisions or {})
         agent._wake = wake
         # state.run_id is the outer run_id; _resume_stream recomputes _ckp_id.
@@ -899,21 +970,100 @@ class AgentRuntime:
         ]
         return await self._wake_each(due, {"at": now})
 
+    async def unfinished(self) -> list[dict[str, Any]]:
+        """This queue's runs that haven't ended, oldest first: parked ones, and ones
+        indexed as running (live in some process, or left by one that stopped)."""
+        entries: list[dict[str, Any]] = await self._parking_store().parked(
+            queue=self._queue, include_running=True
+        )
+        return entries
+
+    async def recover(self, *, wait_for_leases: bool = True) -> dict[str, dict]:
+        """Continue this queue's runs that a stopped process left, once. For boot.
+
+        Resumes each run indexed as running whose lease is free (its process
+        died: a crash, a kill, a deploy without ``drain``) and each timed park
+        that has come due. Runs live in another process keep their lease and are
+        skipped, as are runs held here, events and approvals still awaited, and
+        runs whose pipeline changed (``PipelineChanged``: resume those with
+        ``allow_changed=True``). Returns each continued run's result by key.
+
+        A Postgres lease outlives its dead owner by up to ``lease_seconds``, so a
+        process that restarts quickly finds its own runs still leased: with
+        ``wait_for_leases`` those are tried once more after that long. Nothing
+        keeps running afterwards: call it again (at the next boot, from cron)
+        for runs left later.
+        """
+        from harness.parking import RUNNING
+
+        now = time.time()
+        due = [
+            e
+            for e in await self.unfinished()
+            if e["key"] not in self._held
+            and e["key"] not in self._active
+            and (
+                e.get("reason") == RUNNING
+                or (isinstance(e.get("until"), int | float) and e["until"] <= now)
+            )
+        ]
+
+        def wake(entry: dict[str, Any]) -> dict[str, Any] | None:
+            return None if entry.get("reason") == RUNNING else {"at": time.time()}
+
+        results, in_use = await self._resume_each(due, wake)
+        lease_seconds = getattr(self._checkpoint_store, "lease_seconds", 0)
+        left = [e for e in in_use if e.get("reason") == RUNNING]
+        if wait_for_leases and left and lease_seconds:
+            await asyncio.sleep(lease_seconds)
+            results.update((await self._resume_each(left, wake))[0])
+        return results
+
     async def _wake_each(self, entries: list[dict], wake: dict | None) -> dict[str, dict]:
+        return (await self._resume_each(entries, lambda _entry: wake))[0]
+
+    async def _resume_each(
+        self, entries: list[dict[str, Any]], wake: Any
+    ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+        """Resume each run in turn: their results, and the entries another process
+        had leased."""
         from harness.parking import PipelineChanged
         from harness.runlog import RunInUse
 
-        results: dict[str, dict] = {}
+        results: dict[str, dict[str, Any]] = {}
+        in_use: list[dict[str, Any]] = []
         for entry in entries:
             key = entry["key"]
             try:
-                results[key] = await _collect(self._resume_root(key, wake=wake))
-            except (RunInUse, KeyError):
-                continue  # another worker has it, or it finished meanwhile
+                results[key] = await _collect(self._resume_root(key, wake=wake(entry)))
+            except RunInUse:
+                in_use.append(entry)  # another worker has it
+            except KeyError as exc:
+                await self._drop_if_never_recorded(key)  # or it finished meanwhile
+                store = self._checkpoint_store
+                if store is not None and await store.read(key) is not None:
+                    # Its checkpoint is there, so this runtime can't build it: a
+                    # queue whose processes don't all register the same agents.
+                    logger.warning("run %s can't be rebuilt by this runtime: %s", key, exc)
             except PipelineChanged:
                 # Left for someone to resume with allow_changed=True; the rest go on.
                 logger.warning("parked run %s needs a pipeline this runtime doesn't build", key)
-        return results
+        return results, in_use
+
+    async def _drop_if_never_recorded(self, key: str) -> None:
+        """Unindex a run that died before recording anything: nothing to resume."""
+        from harness.parking import RUNNING
+        from harness.runlog import RunInUse
+
+        store = self._checkpoint_store
+        lease = getattr(store, "lease", None)
+        if store is None or not callable(lease):
+            return
+        with contextlib.suppress(RunInUse):
+            async with lease(key):  # not live anywhere
+                entry = await self._entry(key)
+                if (entry or {}).get("reason") == RUNNING and await store.read(key) is None:
+                    await store.unpark(key)
 
     async def history(self, ckp_id: str) -> list[dict]:
         """Where an agent run has been: ``{seq, at, step, phase}`` per record.
@@ -1293,7 +1443,7 @@ class AgentRuntime:
                 result = _parked(event)
         return result
 
-    async def run_agent_stream(self, agent_id: str, task: str):
+    async def run_agent_stream(self, agent_id: str, task: str, *, run_id: str | None = None):
         """
         Run a single named agent directly, bypassing orchestrator planning.
 
@@ -1303,23 +1453,30 @@ class AgentRuntime:
 
         async for event in runtime.run_agent_stream("researcher", "what is 2+2?"):
             ...
+
+        ``run_id`` names the work (a message, job or order id): calling again
+        with it continues that run, or returns its answer if it finished.
+        Without one, every call is a new run (``recover()`` still finds it).
         """
         tracer = self._make_tracer()
-        run_id = str(uuid.uuid4())
+        explicit = run_id is not None
+        run_id = run_id or str(uuid.uuid4())
         tracer.start_run(run_id, task)
         try:
             async with self._steering_lifecycle():
-                async for event in self._run_agent_with_tracer(agent_id, task, tracer, run_id):
+                async for event in self._run_agent_with_tracer(
+                    agent_id, task, tracer, run_id, explicit=explicit
+                ):
                     yield event
         finally:
             tracer.end_run()
 
-    async def run_agent(self, agent_id: str, task: str) -> dict:
+    async def run_agent(self, agent_id: str, task: str, *, run_id: str | None = None) -> dict:
         """Blocking single-agent run. Returns the TASK_DONE payload dict."""
         from harness.events import EventType
 
         result: dict = {}
-        async for event in self.run_agent_stream(agent_id, task):
+        async for event in self.run_agent_stream(agent_id, task, run_id=run_id):
             if event.type == EventType.TASK_DONE:
                 result = event.payload
             elif event.type == EventType.ERROR:
@@ -1328,12 +1485,14 @@ class AgentRuntime:
                 result = _parked(event)
         return result
 
-    async def run(self, goal: str) -> dict:
+    async def run(self, goal: str, *, run_id: str | None = None) -> dict:
         from harness.events import EventType
 
-        orchestrator, tracer, guard = self._build_orchestrator()
+        orchestrator, tracer, guard = self._build_orchestrator(run_id=run_id)
         result: dict = {}
-        async for event in self._orchestrated(orchestrator, orchestrator.run_stream(goal)):
+        async for event in self._orchestration(
+            orchestrator, goal, run_id is not None, orchestrator.run_stream
+        ):
             if event.type == EventType.DONE:
                 result = event.payload
             elif event.type == EventType.PARKED and not event.parent_agent_id:
@@ -1342,7 +1501,9 @@ class AgentRuntime:
         result["budget"] = guard.snapshot()
         return result
 
-    async def run_stream(self, goal: str, *, guard: BudgetGuard | None = None):
+    async def run_stream(
+        self, goal: str, *, guard: BudgetGuard | None = None, run_id: str | None = None
+    ):
         """
         Yield BusEvents as the orchestrator runs. Caller consumes events live
         for UI / partial-result display. The final DONE event's payload is the
@@ -1356,6 +1517,9 @@ class AgentRuntime:
         classifier-slot spending, so the breakdown remains coherent across
         classify → plan → synth. When None, ``_build_orchestrator`` creates
         a fresh guard — the normal path for direct ``run_stream`` callers.
+
+        ``run_id`` names the work, as for ``run_agent_stream``: calling again
+        with it continues that run, or returns its answer if it finished.
         """
         async with self._steering_lifecycle():
             if self._checkpoint_store is not None:
@@ -1366,11 +1530,31 @@ class AgentRuntime:
                     async for event in self.resume_stream(resume_key):
                         yield event
                     return
-            orchestrator, _tracer, _guard = self._build_orchestrator(guard=guard)
-            async for event in self._orchestrated(orchestrator, orchestrator.run_stream(goal)):
+            orchestrator, _tracer, _guard = self._build_orchestrator(guard=guard, run_id=run_id)
+            async for event in self._orchestration(
+                orchestrator, goal, run_id is not None, orchestrator.run_stream
+            ):
                 yield event
 
-    async def run_with_plan_stream(self, plan: Plan, goal: str):
+    def _orchestration(
+        self, orchestrator: Any, goal: str, explicit: bool, run: Any
+    ) -> AsyncIterator[BusEvent]:
+        """Start (or continue, or answer) an orchestration: ``run(goal)`` starts it."""
+        from harness.events import EventType
+
+        key = orchestrator._run_id
+        return self._begin(
+            orchestrator,
+            key,
+            key,
+            "orchestrator",
+            goal,
+            explicit,
+            lambda: self._orchestrated(orchestrator, run(goal)),
+            EventType.DONE,
+        )
+
+    async def run_with_plan_stream(self, plan: Plan, goal: str, *, run_id: str | None = None):
         """Stream a pre-built plan, bypassing the LLM planner entirely.
 
         Use this for deterministic, repeatable workflows where the task
@@ -1384,25 +1568,32 @@ class AgentRuntime:
                   ``Plan([Task("t1", "analyst", "Analyse X"),
                           Task("t2", "reporter", "Report Y", depends_on=["t1"])])``
             goal: Goal text for memory context injection and synthesis prompt.
+            run_id: names the work, as for ``run_stream``.
         """
         async with self._steering_lifecycle():
-            orchestrator, _tracer, _guard = self._build_orchestrator()
-            async for event in self._orchestrated(
-                orchestrator, orchestrator.run_with_plan_stream(plan, goal)
+            orchestrator, _tracer, _guard = self._build_orchestrator(run_id=run_id)
+            async for event in self._orchestration(
+                orchestrator,
+                goal,
+                run_id is not None,
+                lambda g: orchestrator.run_with_plan_stream(plan, g),
             ):
                 yield event
 
-    async def run_with_plan(self, plan: Plan, goal: str) -> dict:
+    async def run_with_plan(self, plan: Plan, goal: str, *, run_id: str | None = None) -> dict:
         """Run a pre-built plan and return the DONE payload.
 
         Blocking version of ``run_with_plan_stream()``.
         """
         from harness.events import EventType
 
-        orchestrator, tracer, guard = self._build_orchestrator()
+        orchestrator, tracer, guard = self._build_orchestrator(run_id=run_id)
         result: dict = {}
-        async for event in self._orchestrated(
-            orchestrator, orchestrator.run_with_plan_stream(plan, goal)
+        async for event in self._orchestration(
+            orchestrator,
+            goal,
+            run_id is not None,
+            lambda g: orchestrator.run_with_plan_stream(plan, g),
         ):
             if event.type == EventType.DONE:
                 result = event.payload

@@ -49,6 +49,8 @@ from harness.parking import (
     ParkRun,
     child_entry,
     combine_held,
+    mark_ended,
+    mark_running,
     park_for,
     rate_limited,
     supports_parking,
@@ -298,6 +300,9 @@ class BaseAgent:
         # Set by AgentRuntime: its queue and this agent's pipeline fingerprint,
         # stamped on a root's parked state (harness/parking.py).
         self._park_tags: dict[str, Any] = {}
+        # Set by AgentRuntime on a root run it started: what it indexes the run
+        # under (run_id, goal, queue, ...) while it runs and once it ends.
+        self._run_status: dict[str, Any] | None = None
         self._pause_requested: bool = False
         # Approval decisions brought back to a run parked on a deferred
         # approval: approval_id -> ApprovalResponse, used instead of asking.
@@ -336,6 +341,7 @@ class BaseAgent:
         clone._steering = asyncio.Queue()
         clone._can_park = False
         clone._parent = None
+        clone._run_status = None
         clone._down_wake = None
         clone._pause_requested = False
         clone._decisions = {}
@@ -471,6 +477,7 @@ class BaseAgent:
 
         async with self._lease(), source_cm:
             await self._open_log(fresh=True)
+            await mark_running(self._checkpoint_store, self._ckp_id, self._status())
             async with _ResumeHint(
                 self._resume_key,
                 self._checkpoint_store,
@@ -487,8 +494,10 @@ class BaseAgent:
                     if not event.parent_agent_id:
                         if event.type == EventType.TASK_DONE:
                             await self._clear_checkpoint(run_id)
+                            await self._record_end(event)  # after: clearing unindexes
                             hint.done = True
                         elif event.type in (EventType.ERROR, EventType.PARKED):
+                            await self._record_end(event)
                             # Terminal ERROR (max_steps, budget exceeded, mid-run
                             # crash translated to ERROR by ``_run_stream_internal``)
                             # is "the agent ran to completion but failed", NOT a
@@ -590,7 +599,9 @@ class BaseAgent:
         async with self._lease(), source_cm:
             await self._still_current(loaded)
             store = self._checkpoint_store
-            if supports_parking(store):
+            if self._status() is not None:
+                await mark_running(store, self._ckp_id, self._status())  # resumed
+            elif supports_parking(store):
                 await store.unpark(self._ckp_id)  # resumed: no longer parked or paused
             await self._open_log(fresh=False)
             async with _ResumeHint(
@@ -608,8 +619,10 @@ class BaseAgent:
                     if not event.parent_agent_id:
                         if event.type == EventType.TASK_DONE:
                             await self._clear_checkpoint(run_id)
+                            await self._record_end(event)  # after: clearing unindexes
                             hint.done = True
                         elif event.type in (EventType.ERROR, EventType.PARKED):
+                            await self._record_end(event)
                             hint.done = True
                     yield event
 
@@ -763,7 +776,8 @@ class BaseAgent:
         store = self._checkpoint_store
         # Only the root is indexed: a child is found, and woken, through it.
         if self._parent is None and self._checkpoint_resume_enabled and supports_parking(store):
-            await store.park(self._ckp_id, {**state.parked, "agent_id": self.config.agent_id})
+            entry = {**(self._status() or {}), **state.parked, "agent_id": self.config.agent_id}
+            await store.park(self._ckp_id, entry)
         return BusEvent.parked(
             self.config.agent_id,
             ckp_id=self._ckp_id,
@@ -882,6 +896,23 @@ class BaseAgent:
         stored = await store.read(self._ckp_id)
         if stored is None or _without_memory(load_state(stored).to_dict()) != loaded:
             raise RunInUse(self._ckp_id)
+
+    def _status(self) -> dict[str, Any] | None:
+        """The run's index entry fields, for a root the runtime started."""
+        if self._parent is not None or not self._checkpoint_resume_enabled:
+            return None
+        return self._run_status
+
+    async def _record_end(self, event: BusEvent) -> None:
+        """A root's answer or failure: index it as ended (harness.parking)."""
+        if event.type == EventType.TASK_DONE:
+            await mark_ended(
+                self._checkpoint_store, self._ckp_id, self._status(), result=event.payload
+            )
+        elif event.type == EventType.ERROR:
+            await mark_ended(
+                self._checkpoint_store, self._ckp_id, self._status(), error=event.error
+            )
 
     def _lease(self):
         """Hold this run exclusively while driving it, if the store can."""

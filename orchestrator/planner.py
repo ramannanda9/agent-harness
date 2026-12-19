@@ -40,6 +40,7 @@ from typing import Any
 from harness.checkpoint import _ResumeHint
 from harness.events import BusEvent, EventType
 from harness.hitl import stdout_lock as _hitl_stdout_lock
+from harness.parking import mark_ended, mark_running
 from harness.runstate import OrchestratorState, TaskState, TaskStatus
 from harness.utils import fire, parse_llm_json
 
@@ -226,6 +227,9 @@ class Orchestrator:
         self._wake: dict[str, Any] | None = None
         self._parked: dict[str, Any] | None = None
         self._park_tags: dict[str, Any] = {}  # set by AgentRuntime: queue, pipeline
+        # Set by AgentRuntime: what it indexes the run under while it runs and
+        # once it ends (harness/parking.py).
+        self._run_status: dict[str, Any] | None = None
 
     # ── Parking ────────────────────────────────────────────────────────────────
 
@@ -233,6 +237,13 @@ class Orchestrator:
         """Hold the orchestration exclusively while driving it, if the store can."""
         lease = getattr(self._checkpoint_store, "lease", None)
         return lease(self._run_id) if callable(lease) else contextlib.nullcontext()
+
+    async def _record_end(self, event: BusEvent) -> None:
+        """The orchestration's answer: index it as ended (harness.parking)."""
+        if event.type == EventType.DONE:
+            await mark_ended(
+                self._checkpoint_store, self._run_id, self._run_status, result=event.payload
+            )
 
     def pause(self) -> None:
         """Park the orchestration: its running tasks park at their next step."""
@@ -278,7 +289,8 @@ class Orchestrator:
         await self._write_orch_checkpoint(goal, plan, tasks, replan_count, aborted)
         store = self._checkpoint_store
         if store is not None and supports_parking(store):
-            await store.park(self._run_id, {**self._parked, "agent_id": "orchestrator"})
+            entry = {**(self._run_status or {}), **self._parked, "agent_id": "orchestrator"}
+            await store.park(self._run_id, entry)
         self._tracer.end_run()
         return BusEvent.parked(
             "orchestrator", ckp_id=self._run_id, step=0, phase="act", parked=self._parked
@@ -311,6 +323,7 @@ class Orchestrator:
         self._set_agent_resume_keys()
         async with self._lease():  # one driver at a time, as for an agent run
             await self._write_orch_checkpoint(goal, plan, _initial_task_states(plan), 0)
+            await mark_running(self._checkpoint_store, self._run_id, self._run_status)
             async with _ResumeHint(self._run_id, self._checkpoint_store, "Orchestration") as hint:
                 async for event in self._execute_plan_stream(goal, plan, {}, 0):
                     if (
@@ -318,6 +331,7 @@ class Orchestrator:
                         and not event.parent_agent_id
                     ):
                         hint.done = True
+                        await self._record_end(event)
                     yield event
 
     async def resume_stream(self, state: OrchestratorState) -> AsyncGenerator[BusEvent, None]:
@@ -360,7 +374,9 @@ class Orchestrator:
                 stored = await store.read(self._run_id)
                 if stored is None or load_state(stored).to_dict() != loaded:
                     raise RunInUse(self._run_id)
-            if store is not None and supports_parking(store):
+            if self._run_status is not None:
+                await mark_running(store, self._run_id, self._run_status)  # resumed
+            elif store is not None and supports_parking(store):
                 await store.unpark(self._run_id)
 
             yield BusEvent.plan("orchestrator", plan=state.plan, resumed=True)
@@ -380,6 +396,7 @@ class Orchestrator:
                         and not event.parent_agent_id
                     ):
                         hint.done = True
+                        await self._record_end(event)
                     yield event
 
     async def run_with_plan_stream(self, plan: Plan, goal: str) -> AsyncGenerator[BusEvent, None]:
@@ -406,6 +423,7 @@ class Orchestrator:
         self._set_agent_resume_keys()
         async with self._lease():  # one driver at a time, as for an agent run
             await self._write_orch_checkpoint(goal, plan, _initial_task_states(plan), 0)
+            await mark_running(self._checkpoint_store, self._run_id, self._run_status)
             async with _ResumeHint(self._run_id, self._checkpoint_store, "Orchestration") as hint:
                 async for event in self._execute_plan_stream(goal, plan, {}, 0):
                     if (
@@ -413,6 +431,7 @@ class Orchestrator:
                         and not event.parent_agent_id
                     ):
                         hint.done = True
+                        await self._record_end(event)
                     yield event
 
     def _set_agent_resume_keys(self) -> None:

@@ -265,3 +265,63 @@ def plan_fingerprint(agents: dict[str, Any]) -> str:
     """A plan's pipeline: every agent it can hand a task to."""
     shape = sorted((aid, a._park_tags.get("pipeline", "")) for aid, a in agents.items())
     return hashlib.sha256(json.dumps(shape).encode()).hexdigest()[:16]
+
+
+# ── Run status (crash recovery) ───────────────────────────────────────────────
+#
+# The parked index holds one entry per root run the runtime started, not only
+# parked ones: ``running`` from before its first event until it parks or ends,
+# so a run whose process died is still listed (``AgentRuntime.unfinished``);
+# ``done`` / ``failed`` once it ends, kept only for a run given an explicit
+# ``run_id``, so a retry with that id gets its result rather than a second run.
+# ``parked()`` lists only parked entries, as before.
+
+RUNNING, DONE, FAILED = "running", "done", "failed"
+STATUS_REASONS = frozenset({RUNNING, DONE, FAILED})
+
+
+class RunIdConflict(ValueError):
+    """A ``run_id`` reused for different work (another goal than its run's)."""
+
+    def __init__(self, key: str) -> None:
+        super().__init__(
+            f"Run {key!r} exists with a different goal. A run_id names one piece of "
+            "work: use a new id for new work."
+        )
+        self.key = key
+
+
+async def mark_running(store: Any, key: str, status: dict[str, Any] | None) -> None:
+    """Index a root run as running (``status``: what the runtime knows of it)."""
+    if status is not None and supports_parking(store):
+        await store.park(key, {**status, "reason": RUNNING})
+
+
+async def mark_ended(
+    store: Any,
+    key: str,
+    status: dict[str, Any] | None,
+    *,
+    result: dict[str, Any] | None = None,
+    error: str | None = None,
+) -> None:
+    """A root run ended: keep its result for a retry of its explicit run_id, or
+    drop its entry (nobody can retry an id they never chose)."""
+    if status is None or not supports_parking(store):
+        return
+    if not status.get("explicit"):
+        await store.unpark(key)
+    elif error is not None:
+        await store.park(key, {**status, "reason": FAILED, "error": error})
+    else:
+        await store.park(key, {**status, "reason": DONE, "result": result})
+
+
+def exit_code(result: dict[str, Any]) -> int:
+    """A process exit code for a run's result: 0 answered, 75 parked
+    (EX_TEMPFAIL: not done, try again later), 1 failed."""
+    if result.get("parked"):
+        return 75
+    if result.get("error"):
+        return 1
+    return 0
