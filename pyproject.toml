@@ -40,6 +40,9 @@ openai = ["openai>=1.0"]
 http = ["httpx>=0.27"]
 # MCP (Model Context Protocol) tool adapter.
 mcp = ["mcp>=2"]
+# Agent Client Protocol server (harness.acp): drive a PersistentAgent from Zed,
+# JetBrains, Neovim / Emacs plugins or any other ACP client.
+acp = ["agent-client-protocol>=1.1,<2"]
 # OpenTelemetry tracing — visualise runs in Jaeger / Datadog / etc.
 otel = [
     "opentelemetry-api>=1.20",
@@ -65,6 +68,7 @@ dev = [
     "opentelemetry-api>=1.20",
     "opentelemetry-sdk>=1.20",
     "opentelemetry-exporter-otlp-proto-http>=1.20",
+    "agent-client-protocol>=1.1,<2",
 ]
 
 [tool.setuptools.packages.find]
