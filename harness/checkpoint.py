@@ -163,19 +163,36 @@ class FileCheckpointStore:
         self._pause_path(run_id).unlink(missing_ok=True)
 
     async def parked(
-        self, *, due_by: float | None = None, event: str | None = None, queue: str | None = None
+        self,
+        *,
+        due_by: float | None = None,
+        event: str | None = None,
+        queue: str | None = None,
+        include_running: bool = False,
     ) -> list[dict]:
         """Parked runs, oldest first: all, or those due by a time or waiting for an
-        event; only one queue's (``AgentRuntime(queue=)``) when given."""
+        event; only one queue's (``AgentRuntime(queue=)``) when given. With
+        ``include_running``, runs indexed as running too (crashed, or live)."""
         out = []
         for path in self._dir.glob("*.parked"):
             try:
                 entry = json.loads(path.read_text())
             except (OSError, json.JSONDecodeError):
                 continue  # unparked or being replaced as we read
-            if (queue is None or entry_queue(entry) == queue) and _matches(entry, due_by, event):
+            if (
+                (queue is None or entry_queue(entry) == queue)
+                and _listed(entry, include_running)
+                and _matches(entry, due_by, event)
+            ):
                 out.append(entry)
         return sorted(out, key=lambda e: e.get("at", 0))
+
+    async def entry(self, run_id: str) -> dict[str, Any] | None:
+        """A run's index entry, whatever its reason (parked, running, done, failed)."""
+        try:
+            return dict(json.loads(self._parked_path(run_id).read_text()))
+        except (OSError, json.JSONDecodeError):
+            return None
 
     async def request_pause(self, run_id: str) -> None:
         self._pause_path(run_id).touch()
@@ -212,12 +229,21 @@ class FileCheckpointStore:
     def purge_old(cls, days: int = 7, checkpoint_dir: str | Path | None = None) -> int:
         """Delete checkpoint files older than `days`. Returns count removed.
 
-        A parked run's files are kept however old: it's waiting, not abandoned.
+        A parked or running run's files are kept however old: it's waiting, or
+        crashed and not yet recovered. A finished run's kept result goes with them.
         """
         store = cls(checkpoint_dir)
         cutoff = time.time() - days * 86_400
-        parked = {p.name[: -len(".parked")] for p in store._dir.glob("*.parked")}
         removed = 0
+        for p in store._dir.glob("*.parked"):
+            try:
+                ended = json.loads(p.read_text()).get("reason") in ("done", "failed")
+            except (OSError, json.JSONDecodeError):
+                continue
+            if ended and p.stat().st_mtime < cutoff:
+                p.unlink()
+                removed += 1
+        parked = {p.name[: -len(".parked")] for p in store._dir.glob("*.parked")}
         for pattern in ("*.json", "*.log", "*.lock", "*.pause"):
             for p in store._dir.glob(pattern):
                 if p.stem in parked:
@@ -231,6 +257,12 @@ class FileCheckpointStore:
 def entry_queue(entry: dict[str, Any]) -> str:
     """The queue a parked entry belongs to (entries from before queues: default)."""
     return str(entry.get("queue") or "default")
+
+
+def _listed(entry: dict[str, Any], include_running: bool) -> bool:
+    """Parked entries always; running ones on request; ended ones never."""
+    reason = entry.get("reason")
+    return reason not in ("done", "failed") and (include_running or reason != "running")
 
 
 def _matches(entry: dict, due_by: float | None, event: str | None) -> bool:

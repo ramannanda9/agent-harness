@@ -1164,8 +1164,8 @@ parent's, so it can park and resume.
   exited): nothing runs in the background to pick it up. Your app resumes it
   with `resume_stream(key)` / `--resume <key>`, which carries on a parked or
   crashed run from its log, when the user comes back or a job is retried.
-  To pick them all up, loop over `await runtime.parked()` at boot, or call
-  `wake_due()` from cron (below).
+  To pick them all up, call `await runtime.recover()` at boot ("After a
+  crash", below).
 - **Two resumers, one run.** The lease lets one drive it; the other gets
   `RunInUse`, and a resumer that read the run before the first finished it
   steps back rather than repeat it.
@@ -1208,8 +1208,9 @@ Anything else the agent calls can park the run too, by raising
 stops at a spend cap or outside business hours.
 
 **Runs nobody is holding** (serverless, scheduled jobs, a holder that
-stopped): call `await runtime.wake_due()` from cron or at boot. It resumes
-every run in the queue whose time has come. It's safe on several workers: a run's lease lets only one
+stopped): call `await runtime.wake_due()` from cron. It resumes every parked
+run in the queue whose time has come (`recover()`, below, also continues
+crashed ones). It's safe on several workers: a run's lease lets only one
 resume it.
 
 **Drain on shutdown.** `runtime.running()` lists the agent runs this runtime is
@@ -1259,6 +1260,66 @@ it can: with no checkpoint store, or under a `PersistentAgent` chat turn (which
 doesn't park; approvals there block as before), a deferred approval is a
 rejection (the gate fails closed) and a wait or rate limit is an error.
 Background tasks park (below). `purge` keeps parked runs however old.
+
+### After a crash
+
+A run the runtime starts is indexed before it does anything, and stays
+indexed until it ends, so a run whose process died (a crash, a kill, a deploy
+without `drain`) can always be found and continued from its log. Nothing runs
+in the background to do it: your app does, in one of two ways.
+
+**Name the work: `run_id=`.** Pass the id of whatever caused the work, and a
+retry continues it instead of doing it again:
+
+```python
+# a queue consumer: redelivery after a crash carries the same message id
+result = await runtime.run_agent("payer", msg.body, run_id=msg.id)
+```
+
+`run_agent(_stream)`, `run(_stream)` and `run_with_plan(_stream)` take it. With
+the same `run_id`:
+
+| The run | The call |
+|---|---|
+| doesn't exist | starts it |
+| crashed, parked, or failed (an error, not an answer) | continues it from its log |
+| finished | returns its answer without running again (`"replayed": True`) |
+| is running in another process | raises `RunInUse` |
+| exists with a different goal | raises `RunIdConflict` |
+
+Take the id from the event that caused the work, so that a retry is that same
+event arriving again: a queue message id, an `Idempotency-Key` header, a
+webhook's delivery id, `refund-order-42`. In a chat, use the user's message
+id, not the chat id: each message is new work. For work you want done again
+(a "regenerate" button), use a new id. Without a `run_id` every call is a new
+run; a finished run's answer is kept only for an explicit `run_id`, and
+`purge` clears those after `days`.
+
+**Or pick them up at boot: `recover()`.** A restarted process needn't know
+any ids, `run_id` or not: the store does.
+
+```python
+await runtime.recover()   # once, at startup
+```
+
+It continues this queue's runs left by a stopped process (indexed as running,
+with a free lease) and timed parks that have come due, and returns their
+results by key. It skips runs live in another process, runs whose pipeline
+changed (`PipelineChanged`), and events or approvals still awaited. A Postgres
+lease outlives a killed owner by up to `lease_seconds`, so a quick restart
+finds its own runs still leased: `recover()` waits that long once and tries
+them again (`wait_for_leases=False` doesn't). `runtime.unfinished()` lists
+the runs that haven't ended, running or parked.
+
+Nobody is streaming a recovered run, so its result goes back from `recover()`,
+by key; to tell a user, start the run with a `run_id` you keep with your own
+record of who asked (a run's key is `"<run_id>:<agent_id>"`, or the `run_id`
+itself for an orchestration).
+
+**Supervisors and exit codes.** A process that runs one job can exit with
+`harness.parking.exit_code(result)`: 0 answered, 75 parked (`EX_TEMPFAIL`:
+not done, try later), 1 failed. Your supervisor or scheduler retries it, and
+the same `run_id` continues the run.
 
 ### Background tasks that outlive the process
 

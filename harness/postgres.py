@@ -73,6 +73,8 @@ ALTER TABLE ah_parked ADD COLUMN IF NOT EXISTS events TEXT[];
 -- Which runtime's runs these are (AgentRuntime(queue=)): a worker reads only its own.
 ALTER TABLE ah_parked ADD COLUMN IF NOT EXISTS queue TEXT NOT NULL DEFAULT 'default';
 CREATE INDEX IF NOT EXISTS ah_parked_queue_until ON ah_parked (queue, until);
+-- Why the run is indexed: a park reason, or running / done / failed (NULL: parked).
+ALTER TABLE ah_parked ADD COLUMN IF NOT EXISTS reason TEXT;
 CREATE TABLE IF NOT EXISTS ah_pause_requests (
     key TEXT PRIMARY KEY,
     at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -247,11 +249,11 @@ class PostgresCheckpointStore(_Postgres):
         async with self._tx() as conn:
             await conn.execute(
                 """
-                INSERT INTO ah_parked (key, info, until, event, events, queue, at)
-                VALUES (%s, %s, %s, %s, %s, %s, now())
+                INSERT INTO ah_parked (key, info, until, event, events, queue, reason, at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, now())
                 ON CONFLICT (key) DO UPDATE SET info = EXCLUDED.info, until = EXCLUDED.until,
                     event = EXCLUDED.event, events = EXCLUDED.events, queue = EXCLUDED.queue,
-                    at = now()
+                    reason = EXCLUDED.reason, at = now()
                 """,
                 (
                     run_id,
@@ -260,6 +262,7 @@ class PostgresCheckpointStore(_Postgres):
                     info.get("event"),
                     parked_events(info) or None,
                     str(info.get("queue") or "default"),
+                    info.get("reason"),
                 ),
             )
             await conn.execute("DELETE FROM ah_pause_requests WHERE key = %s", (run_id,))
@@ -270,23 +273,45 @@ class PostgresCheckpointStore(_Postgres):
             await conn.execute("DELETE FROM ah_pause_requests WHERE key = %s", (run_id,))
 
     async def parked(
-        self, *, due_by: float | None = None, event: str | None = None, queue: str | None = None
+        self,
+        *,
+        due_by: float | None = None,
+        event: str | None = None,
+        queue: str | None = None,
+        include_running: bool = False,
     ) -> list[dict]:
         """Parked runs, oldest first: all, or those due by a time or waiting for an
-        event; only one queue's (``AgentRuntime(queue=)``) when given."""
+        event; only one queue's (``AgentRuntime(queue=)``) when given. With
+        ``include_running``, runs indexed as running too (crashed, or live)."""
         async with self._tx() as conn:
             cur = await conn.execute(
                 """
                 SELECT key, info, extract(epoch FROM at) FROM ah_parked
                 WHERE (%s::text IS NULL OR queue = %s::text)
+                  AND (reason IS NULL OR reason NOT IN ('done', 'failed'))
+                  AND (%s OR reason IS DISTINCT FROM 'running')
                   AND ((%s::float8 IS NULL AND %s::text IS NULL)
                    OR until <= %s::float8 OR event = %s::text OR %s::text = ANY(events))
                 ORDER BY at
                 """,
-                (queue, queue, due_by, event, due_by, event, event),
+                (queue, queue, include_running, due_by, event, due_by, event, event),
             )
             rows = await cur.fetchall()
         return [{**json.loads(info), "key": key, "at": float(at)} for key, info, at in rows]
+
+    async def entry(self, run_id: str) -> dict[str, Any] | None:
+        """A run's index entry, whatever its reason (parked, running, done, failed)."""
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                "SELECT info, extract(epoch FROM at) FROM ah_parked WHERE key = %s", (run_id,)
+            )
+            row = await cur.fetchone()
+        return {**json.loads(row[0]), "key": run_id, "at": float(row[1])} if row else None
+
+    @property
+    def lease_seconds(self) -> float:
+        """How long a dead owner's lease outlives it."""
+        return self._lease_seconds
 
     async def request_pause(self, run_id: str) -> None:
         async with self._tx() as conn:
@@ -353,11 +378,16 @@ class PostgresCheckpointStore(_Postgres):
     async def purge(self, days: float = 7) -> int:
         """Delete snapshots and logs untouched for ``days``. Returns rows removed.
 
-        A parked run is kept however old: it's waiting, not abandoned.
+        A parked or running run is kept however old: it's waiting, or crashed
+        and not yet recovered. A finished run's kept result goes with them.
         """
         async with self._tx() as conn:
             gone = 0
             for sql in (
+                """
+                DELETE FROM ah_parked WHERE reason IN ('done', 'failed')
+                    AND at < now() - %s * interval '1 day'
+                """,
                 """
                 DELETE FROM ah_checkpoints WHERE updated_at < now() - %s * interval '1 day'
                     AND key NOT IN (SELECT key FROM ah_parked)
