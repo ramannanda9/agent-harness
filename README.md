@@ -1382,6 +1382,11 @@ pip install -e ".[acp]"
 python -m harness.acp examples.acp_agent:build_agent   # what a client runs
 ```
 
+The example picks its model with `AH_PROVIDER`: `anthropic` (default) or
+`openai` with an API key, or `openai-codex` / `claude-code` with your own login
+from `python -m harness.cli login …`, for running it yourself. Anything you ship
+to other people should use an API key.
+
 In Zed, add it under `agent_servers` in `settings.json`:
 
 ```json
