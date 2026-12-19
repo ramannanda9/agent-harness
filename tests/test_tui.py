@@ -315,3 +315,39 @@ async def test_spawned_agent_subprocess(tmp_path):
         [row] = rows(app)
         assert row.title.startswith("✓ shell: ls")
         assert "ran ls" in row.row.output
+
+
+async def test_the_spawned_agent_gets_the_environment(tmp_path, monkeypatch):
+    """AH_PROVIDER=... python -m harness.tui ... must reach the agent process."""
+    import os
+    import sys
+
+    from harness.tui.app import spawn
+
+    monkeypatch.setenv("AH_PROVIDER", "claude-code")
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    app = HarnessTui(
+        spawn([sys.executable, "-m", "harness.acp", "tests.acp_wiring:build_from_env"], cwd=repo),
+        cwd=str(tmp_path),
+    )
+    async with app.run_test(size=(100, 40)) as pilot:
+        await until(pilot, app.ready.is_set, timeout=30)
+        await type_and_send(pilot, "which provider?")
+        await until(pilot, lambda: app.turn is not None and app.turn.done(), timeout=30)
+        assert "provider=claude-code" in app.query(Markdown).last().source
+
+
+async def test_an_agent_that_fails_to_start_points_at_its_log(tmp_path):
+    import sys
+
+    from harness.tui.app import spawn
+
+    log = tmp_path / "agent.log"
+    app = HarnessTui(
+        spawn([sys.executable, "-m", "harness.acp", "no_such_module:build"], log=str(log)),
+        cwd=str(tmp_path),
+    )
+    async with app.run_test(size=(100, 40)) as pilot:
+        await until(pilot, lambda: any("failed" in n for n in texts(app, "notice")), timeout=30)
+        assert str(log) in " ".join(texts(app, "notice"))
+    assert "No module named 'no_such_module'" in log.read_text()
