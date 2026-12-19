@@ -1,7 +1,7 @@
 """Terminal client for ACP agents (optional ``[tui]`` extra).
 
-    python -m harness.tui examples.acp_agent:build_agent
-    python -m harness.tui --command "some-acp-agent --acp"
+    agent-harness chat [--provider claude-code] [module:attribute]
+    agent-harness chat --command "some-acp-agent --acp"
 
 See ``harness.tui.app`` for the layout and keys.
 """
