@@ -67,7 +67,14 @@ _PLAN_APPROVE, _PLAN_REJECT = "approve_plan", "reject_plan"
 class HarnessAcpAgent:
     """An ACP agent backed by a ``PersistentAgent``. Serve it with :func:`serve`."""
 
-    def __init__(self, app: PersistentAgent, *, name: str = "agent-harness") -> None:
+    def __init__(
+        self, app: PersistentAgent, *, name: str = "agent-harness", stream_answer: bool = True
+    ) -> None:
+        """``stream_answer`` turns on the coordinator's ``stream_tokens``, so the
+        answer reaches the client as it is written; pass False to send it whole
+        when the turn ends. Token events go only to this server's mapper."""
+        if stream_answer:
+            app._coordinator.config.stream_tokens = True
         self._app = app
         self._name = name
         self._conn: Any = None

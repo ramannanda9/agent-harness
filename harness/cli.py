@@ -133,6 +133,9 @@ def _agent_arguments(parser: argparse.ArgumentParser) -> None:
         help="model provider for the built-in agent (sets AH_PROVIDER; default anthropic)",
     )
     parser.add_argument("--model", help="model name for that provider (sets AH_MODEL)")
+    parser.add_argument(
+        "--no-stream", action="store_true", help="send the answer whole when the turn ends"
+    )
 
 
 def _run_agent_command(args: argparse.Namespace) -> int:
@@ -152,6 +155,7 @@ def _run_agent_command(args: argparse.Namespace) -> int:
                 shlex.split(args.command_line)
                 if args.command_line
                 else [sys.executable, "-m", "harness.acp", args.target]
+                + (["--no-stream"] if args.no_stream else [])
             )
             HarnessTui(spawn(command, cwd=args.cwd), session_id=args.session, cwd=args.cwd).run()
             return 0
@@ -163,7 +167,7 @@ def _run_agent_command(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    serve_main([args.target, "--name", args.name])
+    serve_main([args.target, "--name", args.name] + (["--no-stream"] if args.no_stream else []))
     return 0
 
 

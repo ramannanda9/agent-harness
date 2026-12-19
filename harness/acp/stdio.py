@@ -50,9 +50,11 @@ async def _streams(protocol_fd: int) -> tuple[asyncio.StreamReader, asyncio.Stre
     return reader, asyncio.StreamWriter(transport, protocol, None, loop)
 
 
-async def serve(app: PersistentAgent, *, name: str = "agent-harness") -> None:
+async def serve(
+    app: PersistentAgent, *, name: str = "agent-harness", stream_answer: bool = True
+) -> None:
     """Serve ``app`` to the ACP client on this process's stdin/stdout until it disconnects."""
-    agent = HarnessAcpAgent(app, name=name)
+    agent = HarnessAcpAgent(app, name=name, stream_answer=stream_answer)
     with _private_stdout() as protocol_fd:
         reader, writer = await _streams(protocol_fd)
         # HarnessAcpAgent implements the methods it serves; the router answers the rest.
