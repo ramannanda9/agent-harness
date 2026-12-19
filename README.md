@@ -15,11 +15,12 @@ pip install -e ".[openai,http,dev]"                  # OpenAI adapter + HTTPFetc
 pip install -e ".[lance,redis,dev]"                  # LanceDB + Redis durable memory
 pip install -e ".[mcp]"                              # MCP tool adapter
 pip install -e ".[otel]"                             # OpenTelemetry tracing
+pip install -e ".[acp]"                              # serve agents to editors (ACP)
 ```
 
 The core package has no runtime dependencies. The `openai`, `http`, `lance`,
-`redis`, `anthropic`, `mcp`, and `otel` extras pull in heavier libs only if
-you opt in.
+`redis`, `anthropic`, `mcp`, `otel`, and `acp` extras pull in heavier libs only
+if you opt in.
 
 ## Quickstart
 
@@ -1364,6 +1365,62 @@ await app.recover_background_tasks()   # when a worker starts
 - **Left behind without a run log.** `recover_background_tasks` marks a task
   failed when the process on this machine that was running it is gone; one
   started on another host is left for `cancel`.
+
+## Editors and other clients (Agent Client Protocol)
+
+`harness.acp` serves a `PersistentAgent` over the
+[Agent Client Protocol](https://agentclientprotocol.com), so any ACP client
+can drive it: Zed, JetBrains IDEs, Neovim and Emacs plugins, terminal clients.
+The client starts the agent as a subprocess and talks JSON-RPC on stdio. The
+agent itself doesn't change: wire it as usual and point the server at a
+function that returns it (or an awaitable of it, or an async context manager
+yielding it, for wiring that owns MCP connections).
+
+```bash
+pip install -e ".[acp]"
+python -m harness.acp examples.acp_agent:build_agent   # what a client runs
+```
+
+In Zed, add it under `agent_servers` in `settings.json`:
+
+```json
+"agent_servers": {
+  "agent-harness": {
+    "type": "custom",
+    "command": "python",
+    "args": ["-m", "harness.acp", "examples.acp_agent:build_agent"],
+    "env": {"ANTHROPIC_API_KEY": "..."}
+  }
+}
+```
+
+What the client sees:
+
+| Harness | ACP |
+|---|---|
+| a chat turn (`PersistentAgent.chat`) | `session/prompt`; the answer arrives as a message, thoughts as thought chunks |
+| an action and its observation | one tool-call row (`in_progress`, then `completed` / `failed`) with the output |
+| a gated tool call | `session/request_permission`: allow once, allow for this session, always allow (saved to your policy file), reject |
+| plan mode | modes `default` / `plan`; the plan arrives as plan entries and is approved through a permission request |
+| slash commands | advertised to the client; `/switch`, `/new`, `/delete` and `/end` belong to the client's own session controls |
+| sessions | `session/list`, and `session/load`, which replays the transcript |
+| Esc | `session/cancel`: the turn stops and nothing from it is written to the session |
+| context usage | usage updates (tokens in context / window size) |
+
+**Steering.** A message sent while a turn is running guides that turn instead
+of queueing behind it: it is read before the turn's next step
+(`PersistentAgent.steer`), and its prompt answers when the turn ends. Clients
+that know the harness can call the `_harness/steer` extension directly.
+
+Notes:
+
+- Anything that writes to stdout while the agent serves (a tool's `print`, a
+  library, a subprocess) goes to stderr instead: stdout carries the protocol.
+- One turn runs at a time: a prompt for another session waits for the running
+  turn, since one `PersistentAgent` drives one coordinator.
+- An agent built with its own `approver=` keeps it; the client is asked only
+  where nothing else would answer. `PersistentAgent(plan_approver=...)` does
+  the same for plan approval in your own frontend.
 
 ## Console rendering
 

@@ -710,3 +710,100 @@ async def test_planner_failure_yields_error_without_invoking_hitl(
     error = next(e for e in events if e.type == EventType.ERROR)
     assert "plan generation failed" in (error.error or "").lower()
     assert captured == [], "HITL must not be invoked when plan generation fails"
+
+
+# ── plan_approver: a caller answers instead of the terminal ───────────────
+
+_PLAN = {
+    "summary": "Greet the user",
+    "steps": [{"step": 1, "intent": "Say hi", "tool": None, "args": {}, "why": "polite"}],
+}
+
+
+@pytest.mark.asyncio
+async def test_plan_approver_answers_instead_of_the_terminal(monkeypatch: pytest.MonkeyPatch):
+    terminal = _stub_plan_approval(monkeypatch, [])
+    llm = _ScriptedLLM(planner_responses=[_PLAN])
+    app = _make_app(llm=llm)
+    await app.set_plan_mode("s", True)
+    seen: list[tuple[dict, int]] = []
+
+    async def approver(plan: dict, revision: int) -> PlanApprovalResponse:
+        seen.append((plan, revision))
+        return PlanApprovalResponse(approved=True)
+
+    app.plan_approver = approver
+    types = [e.type async for e in app.chat("say hi", session_id="s")]
+
+    assert seen == [(_PLAN, 0)]
+    assert terminal == [], "the terminal prompt must not be used when an approver is set"
+    assert EventType.TASK_DONE in types
+
+
+@pytest.mark.asyncio
+async def test_plan_approver_correction_revises_then_approves(monkeypatch: pytest.MonkeyPatch):
+    _stub_plan_approval(monkeypatch, [])
+    revised = {**_PLAN, "summary": "Greet the user warmly"}
+    llm = _ScriptedLLM(planner_responses=[_PLAN, revised])
+    app = _make_app(llm=llm)
+    await app.set_plan_mode("s", True)
+    answers = [
+        PlanApprovalResponse(approved=False, correction="be warmer"),
+        PlanApprovalResponse(approved=True),
+    ]
+    revisions: list[int] = []
+
+    async def approver(plan: dict, revision: int) -> PlanApprovalResponse:
+        revisions.append(revision)
+        return answers.pop(0)
+
+    app.plan_approver = approver
+    types = [e.type async for e in app.chat("say hi", session_id="s")]
+
+    assert revisions == [0, 1]
+    assert EventType.TASK_DONE in types
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["raises", "wrong type"])
+async def test_plan_approver_without_an_answer_rejects(
+    monkeypatch: pytest.MonkeyPatch, answer: str
+):
+    _stub_plan_approval(monkeypatch, [])
+    llm = _ScriptedLLM(planner_responses=[_PLAN])
+    app = _make_app(llm=llm)
+    await app.set_plan_mode("s", True)
+
+    async def approver(plan: dict, revision: int) -> Any:
+        if answer == "raises":
+            raise ConnectionError("client went away")
+        return {"approved": True}
+
+    app.plan_approver = approver
+    events = [e async for e in app.chat("say hi", session_id="s")]
+
+    assert EventType.TASK_DONE not in [e.type for e in events]
+    assert (await app.session_state("s")).turn_count == 0
+
+
+@pytest.mark.asyncio
+async def test_plan_approver_wait_does_not_count_against_the_time_budget(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _stub_plan_approval(monkeypatch, [])
+    llm = _ScriptedLLM(planner_responses=[_PLAN])
+    app = _make_app(llm=llm)
+    await app.set_plan_mode("s", True)
+    guard = app._coordinator._guard
+    calls: list[str] = []
+    monkeypatch.setattr(guard, "suspend", lambda: calls.append("suspend"))
+    monkeypatch.setattr(guard, "resume", lambda: calls.append("resume"))
+
+    async def approver(plan: dict, revision: int) -> PlanApprovalResponse:
+        calls.append("asked")
+        return PlanApprovalResponse(approved=True)
+
+    app.plan_approver = approver
+    [e async for e in app.chat("say hi", session_id="s")]
+
+    assert calls[:3] == ["suspend", "asked", "resume"]

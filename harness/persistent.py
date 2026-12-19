@@ -23,7 +23,12 @@ from harness.agent_tree import iter_agents, subagent_tool_agent
 from harness.background_tasks import BackgroundTaskManager, BackgroundTaskState
 from harness.events import BusEvent, EventType
 from harness.model_switching import ModelSwitcher
-from harness.plan_mode import PlanDecision, PlanModeController, _render_plan_for_priors
+from harness.plan_mode import (
+    PlanApprover,
+    PlanDecision,
+    PlanModeController,
+    _render_plan_for_priors,
+)
 from harness.session_memory import SessionMemoryController
 from memory.manager import MemoryManager
 
@@ -699,6 +704,7 @@ class PersistentAgent:
         config: PersistentAgentConfig | None = None,
         llm_registry: dict[str, Callable[[], Any]] | None = None,
         default_model: str | None = None,
+        plan_approver: PlanApprover | None = None,
     ) -> None:
         self._coordinator = coordinator
         # A chat turn has to finish to be written to the session, so no agent
@@ -742,6 +748,7 @@ class PersistentAgent:
             coordinator=coordinator,
             llm=lambda: self.llm,
             tool_names=self._available_tool_names,
+            plan_approver=plan_approver,
         )
         # All memory retrieval, reconciliation, and compaction policy lives in
         # the controller. It receives the coordinator token-budget accessor and
@@ -755,6 +762,28 @@ class PersistentAgent:
             token_budget=self._coordinator_input_token_budget,
             summarizer_llm=lambda: self.llm,
         )
+
+    def steer(self, text: str) -> None:
+        """Guide the turn that is running now; it reads the text before its next step.
+
+        A frontend calls this for a message typed while a turn runs, instead
+        of waiting for the turn to end. No turn running: the text is read at
+        the start of the next one.
+        """
+        self._coordinator.steer(text)
+
+    @property
+    def plan_approver(self) -> PlanApprover | None:
+        """Answers plan-mode approval instead of the terminal prompt, when set.
+
+        Called with the proposed plan and its revision number; returns a
+        ``PlanApprovalResponse``. None (the default) prompts on the terminal.
+        """
+        return self._plan_mode.plan_approver
+
+    @plan_approver.setter
+    def plan_approver(self, approver: PlanApprover | None) -> None:
+        self._plan_mode.plan_approver = approver
 
     @property
     def config(self) -> PersistentAgentConfig:
