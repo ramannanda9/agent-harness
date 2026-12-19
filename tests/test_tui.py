@@ -397,3 +397,16 @@ async def test_the_window_streams_the_answer_into_one_message():
         [message] = [i for i in app.conversation.items if getattr(i, "role", "") == "agent"]
         assert message.text == answer
         assert app.query(Markdown).last().source == answer
+
+
+async def test_help_shows_one_command_per_line():
+    app = HarnessTui(in_process(make_app(ScriptedLLM(), gated=False)))
+    async with app.run_test(size=(100, 50)) as pilot:
+        await until(pilot, app.ready.is_set)
+        await type_and_send(pilot, "/help")
+        await finish_turn(pilot)
+        await app.settle()
+        await pilot.pause()
+        shown = app.query(Markdown).last()
+        lines = [ln for ln in str(shown.query_one("MarkdownFence").code).splitlines() if ln.strip()]
+        assert len(lines) > 3

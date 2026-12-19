@@ -627,3 +627,24 @@ def test_the_server_turns_on_answer_streaming_unless_told_not_to(stream_answer):
     app = make_app(ScriptedLLM())
     HarnessAcpAgent(app, stream_answer=stream_answer)
     assert app._coordinator.config.stream_tokens is stream_answer
+
+
+def test_a_multi_line_command_reply_keeps_its_lines():
+    from harness.acp.server import _as_plain_text
+
+    assert _as_plain_text("one line\n") == "one line"
+    assert _as_plain_text("/help  show this\n/new   start") == (
+        "```text\n/help  show this\n/new   start\n```"
+    )
+    # A fence inside the reply can't close the block early.
+    assert _as_plain_text("a\n```x```").startswith("````text\n")
+
+
+async def test_help_arrives_as_a_text_block(wire):
+    client = Client()
+    async with wire(make_app(ScriptedLLM()), client) as conn:
+        session = await conn.new_session(cwd="/tmp")
+        await conn.prompt(session_id=session.session_id, prompt=text("/help"))
+    [reply] = [u for _, u in client.updates if isinstance(u, schema.AgentMessageChunk)]
+    assert reply.content.text.startswith("```text\n") and reply.content.text.endswith("\n```")
+    assert reply.field_meta["harness"]["command"] == "/help"
