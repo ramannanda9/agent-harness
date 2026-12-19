@@ -16,11 +16,12 @@ pip install -e ".[lance,redis,dev]"                  # LanceDB + Redis durable m
 pip install -e ".[mcp]"                              # MCP tool adapter
 pip install -e ".[otel]"                             # OpenTelemetry tracing
 pip install -e ".[acp]"                              # serve agents to editors (ACP)
+pip install -e ".[tui]"                              # terminal client for ACP agents
 ```
 
 The core package has no runtime dependencies. The `openai`, `http`, `lance`,
-`redis`, `anthropic`, `mcp`, `otel`, and `acp` extras pull in heavier libs only
-if you opt in.
+`redis`, `anthropic`, `mcp`, `otel`, `acp`, and `tui` extras pull in heavier
+libs only if you opt in.
 
 ## Quickstart
 
@@ -1421,6 +1422,45 @@ Notes:
 - An agent built with its own `approver=` keeps it; the client is asked only
   where nothing else would answer. `PersistentAgent(plan_approver=...)` does
   the same for plan approval in your own frontend.
+
+### The terminal client
+
+`harness.tui` is a full-screen terminal client for any ACP agent. It starts the
+agent as its own process (`python -m harness.acp …`), so the window only draws
+and the agent only works:
+
+```bash
+pip install -e ".[tui]"
+python -m harness.tui examples.acp_agent:build_agent
+python -m harness.tui examples.acp_agent:build_agent --session <id>   # reopen one
+python -m harness.tui --command "other-agent --acp"                  # any ACP agent
+```
+
+What you see, top to bottom:
+
+- the conversation, which sticks to the bottom as it grows: `›` your
+  messages, dim `∴` thoughts (sub-agents labelled), the answer as markdown;
+- one row per tool call: `⏺` running, `✓` done, `✗` failed or rejected, with
+  its output folded underneath (click a row, or ctrl+o for all);
+- when the agent asks, a bar with numbered options (`1` allow once … `4`
+  reject; `y` / `n` work too; Esc declines);
+- the input box, and a status line with the session, mode, context use and
+  how long the turn has been working.
+
+| Key | Does |
+|---|---|
+| Enter / ctrl+j | send / new line |
+| ↑ ↓ | previous / next message you sent |
+| Tab | complete a slash command |
+| Esc | decline the question shown, else cancel the turn |
+| shift+tab | plan mode on / off |
+| ctrl+o / ctrl+t | expand all tool rows / hide thoughts |
+| ctrl+c | quit |
+
+A message sent while the agent works is shown as `↳ …` and steers the
+running turn. `/new` starts a session and `/switch <id>` opens one; every
+other slash command goes to the agent. The existing
+`examples/persistent_agent_demo.py` and `ConsoleRenderer` are unchanged.
 
 ## Console rendering
 
