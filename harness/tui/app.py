@@ -21,6 +21,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import tempfile
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager
@@ -63,21 +64,30 @@ _PLAN_MARKS = {"pending": "☐", "in_progress": "◐", "completed": "☑"}
 _SEVERITY = {"info": "cyan", "warning": "yellow", "error": "red"}
 
 
-def spawn(command: list[str], cwd: str | None = None) -> Connector:
-    """Connector that starts the agent as a subprocess, as an editor would."""
+def spawn(command: list[str], cwd: str | None = None, log: str | None = None) -> Connector:
+    """Connector that starts the agent as a subprocess, as an editor would.
+
+    The agent gets this process's whole environment (API keys, AH_PROVIDER, …):
+    it is your own command, run as a shell would run it. The ACP SDK alone
+    passes only HOME, PATH and a few others. Its stderr (warnings, tracebacks,
+    stray prints) goes to ``log``, a file in the temp directory by default.
+    """
+    log_path = log or os.path.join(tempfile.gettempdir(), "agent-harness-tui.log")
 
     @contextlib.asynccontextmanager
     async def connect(conversation: Conversation) -> AsyncIterator[Any]:
-        with open(os.devnull, "wb") as quiet:
+        with open(log_path, "ab") as quiet:
             async with acp.spawn_agent_process(
                 cast(acp.Client, conversation),
                 command[0],
                 *command[1:],
                 cwd=cwd,
+                env=dict(os.environ),
                 transport_kwargs={"stderr": quiet},
             ) as (conn, _process):
                 yield conn
 
+    connect.log_path = log_path  # type: ignore[attr-defined]
     return connect
 
 
@@ -258,7 +268,9 @@ class HarnessTui(App[None]):
                 self.ready.set()
                 await self._disconnect.wait()
         except Exception as exc:  # noqa: BLE001 — show it; the window stays readable
-            self.conversation.add_notice("error", "Agent connection failed", str(exc))
+            log = getattr(self._connect, "log_path", None)
+            detail = f"{exc}" + (f" — the agent's output is in {log}" if log else "")
+            self.conversation.add_notice("error", "Agent connection failed", detail)
         finally:
             self.conn = None
 
