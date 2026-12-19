@@ -14,6 +14,7 @@ ignore them; the harness client uses them to nest sub-agent work.
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from collections import defaultdict, deque
 from typing import Any, Literal
@@ -100,14 +101,73 @@ def _meta(event: BusEvent, **extra: Any) -> dict[str, Any]:
     return {"harness": harness}
 
 
+_FINISH = re.compile(r'"action"\s*:\s*"finish"')
+_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", '"': '"', "\\": "\\", "/": "/"}
+
+
+def partial_json_string(text: str, key: str) -> tuple[str, bool] | None:
+    """The string value of ``key`` in JSON that is still arriving.
+
+    Returns (what has arrived so far, decoded; whether the string is complete),
+    or None if the key hasn't started. An escape cut off at the end waits for
+    the next token. A quoted key inside another string can't match: there its
+    quotes are escaped.
+    """
+    match = re.search(rf'"{re.escape(key)}"\s*:\s*"', text)
+    if match is None:
+        return None
+    out: list[str] = []
+    i, n = match.end(), len(text)
+    while i < n:
+        c = text[i]
+        if c == '"':
+            return "".join(out), True
+        if c != "\\":
+            out.append(c)
+            i += 1
+            continue
+        if i + 1 >= n:
+            break
+        e = text[i + 1]
+        if e != "u":
+            out.append(_ESCAPES.get(e, e))
+            i += 2
+            continue
+        if i + 6 > n:
+            break
+        code = int(text[i + 2 : i + 6], 16)
+        if 0xD800 <= code < 0xDC00:  # a surrogate pair: wait for its second half
+            if i + 12 > n:
+                break
+            low = int(text[i + 8 : i + 12], 16)
+            code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+            i += 6
+        out.append(chr(code))
+        i += 6
+    return "".join(out), False
+
+
 class EventMapper:
-    """Maps one turn's events to ACP updates. ``root`` is the coordinator id."""
+    """Maps one turn's events to ACP updates. ``root`` is the coordinator id.
+
+    With token streaming on (``AgentConfig.stream_tokens``), the coordinator's
+    answer is sent as it is written: once a step's JSON says
+    ``"action": "finish"``, the ``"answer"`` string is decoded as it grows.
+    The first piece of each step carries ``_meta.harness.draft_start`` (a
+    finish the run then didn't accept is replaced by the next one), and the
+    turn's last piece carries the whole answer in ``_meta.harness.answer``,
+    so a client can check what it drew. Clients that ignore ``_meta`` get the
+    answer once, as pieces.
+    """
 
     def __init__(self, root: str) -> None:
         self._root = root
         self._open: dict[tuple[str, str, Any], deque[str]] = defaultdict(deque)
         self.answer: str | None = None  # the coordinator's final answer, once seen
         self.error: str | None = None
+        self._step_text = ""  # the coordinator's raw output for the current step
+        self._draft = ""  # the answer sent so far for this step
+        self._thought_sent = False  # this step's thought went out with the draft
 
     def map(self, event: BusEvent) -> list[Update]:
         handler = _HANDLERS.get(event.type)
@@ -131,7 +191,48 @@ class EventMapper:
     def _is_root(self, event: BusEvent) -> bool:
         return not event.parent_agent_id and event.agent_id == self._root
 
+    def _new_step(self) -> None:
+        self._step_text = ""
+        self._thought_sent = False
+
+    def _token(self, event: BusEvent) -> list[Update]:
+        if not self._is_root(event) or not event.token:
+            return []
+        self._step_text += event.token
+        if not _FINISH.search(self._step_text):
+            return []
+        updates: list[Update] = []
+        if not self._thought_sent:
+            # The step's thought comes first, so it doesn't land under the answer.
+            thought = partial_json_string(self._step_text, "thought")
+            if thought is not None and thought[1]:
+                self._thought_sent = True
+                if thought[0].strip():
+                    updates.append(
+                        schema.AgentThoughtChunk(
+                            content=text_block(thought[0].strip() + "\n"),
+                            field_meta=_meta(event),
+                        )
+                    )
+        answer = partial_json_string(self._step_text, "answer")
+        if answer is None:
+            return updates
+        text = answer[0]  # only grows within a step, so the draft is its prefix
+        piece = text[len(self._draft) :]
+        if piece:
+            start = not self._draft
+            self._draft = text
+            updates.append(
+                schema.AgentMessageChunk(
+                    content=text_block(piece),
+                    field_meta=_meta(event, draft_start=start or None),
+                )
+            )
+        return updates
+
     def _thought(self, event: BusEvent) -> list[Update]:
+        if self._is_root(event) and self._thought_sent:
+            return []  # already sent ahead of the streamed answer
         thought = str(event.payload.get("thought") or "").strip()
         if not thought:
             return []
@@ -211,6 +312,9 @@ class EventMapper:
     def _context(self, event: BusEvent) -> list[Update]:
         if not self._is_root(event):
             return []
+        # Sent before each think: the coordinator's next tokens are a new step.
+        self._new_step()
+        self._draft = ""  # a finish streamed before this wasn't the end; the next replaces it
         p = event.payload
         size = int(p.get("max_tokens") or 0)
         if size <= 0:
@@ -281,9 +385,18 @@ class EventMapper:
             return []
         answer = str(event.payload.get("answer") or "")
         self.answer = answer
+        streamed, self._draft = self._draft, ""
         if not answer:
             return []
-        return [schema.AgentMessageChunk(content=text_block(answer), field_meta=_meta(event))]
+        # Send what the stream hasn't shown; the whole answer rides in _meta.
+        rest = answer[len(streamed) :] if answer.startswith(streamed) else answer
+        if not rest and not streamed:
+            return []
+        return [
+            schema.AgentMessageChunk(
+                content=text_block(rest), field_meta=_meta(event, answer=answer)
+            )
+        ]
 
     def _error(self, event: BusEvent) -> list[Update]:
         error = event.error or "unknown error"
@@ -299,6 +412,7 @@ _HANDLERS = {
     EventType.PLAN_PROPOSED: EventMapper._plan_proposed,
     EventType.PLAN: EventMapper._plan,
     EventType.CONTEXT: EventMapper._context,
+    EventType.TOKEN: EventMapper._token,
     EventType.HUMAN_GUIDANCE: EventMapper._guidance,
     EventType.MEMORY: EventMapper._memory,
     EventType.PARKED: EventMapper._parked,

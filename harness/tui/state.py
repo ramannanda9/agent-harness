@@ -188,11 +188,29 @@ class Conversation:
 
     def _on_agent_message_chunk(self, update: Any) -> None:
         text = _text(update.content)
+        meta = _harness_meta(update)
+        whole = meta.get("answer")  # the server's last piece carries the full answer
         if self._agent_message is None:
-            self._agent_message = self._add(Message("agent", text))
+            self._agent_message = self._add(Message("agent", whole if whole is not None else text))
+        elif whole is not None:
+            self._set_answer(whole)
+        elif meta.get("draft_start"):
+            self._set_answer(text)  # a new finish replaces one the run didn't accept
         else:
             self._agent_message.text += text
             self.listener("append", (self._agent_message, text))
+
+    def _set_answer(self, text: str) -> None:
+        message = self._agent_message
+        assert message is not None
+        if text.startswith(message.text):
+            rest = text[len(message.text) :]
+            if rest:
+                message.text = text
+                self.listener("append", (message, rest))
+        else:
+            message.text = text
+            self.listener("replace", message)
 
     def _on_agent_thought_chunk(self, update: Any) -> None:
         text = _text(update.content).strip()

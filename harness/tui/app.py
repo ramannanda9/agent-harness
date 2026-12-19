@@ -247,6 +247,7 @@ class HarnessTui(App[None]):
         self._started = 0.0
         self._changes: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
         self._views: dict[int, Any] = {}
+        self._drawn: dict[int, str] = {}  # the text each message view shows
         self._disconnect = asyncio.Event()
         self._background: set[asyncio.Task[Any]] = set()
 
@@ -442,6 +443,24 @@ class HarnessTui(App[None]):
 
     # ── drawing ─────────────────────────────────────────────────────────────
 
+    async def _catch_up(self, message: Message) -> None:
+        """Bring a message's view to its current text.
+
+        Changes are drawn after they happen, so the text may have moved on
+        (a view mounted late already has it): draw only what the view lacks.
+        """
+        view = self._views.get(id(message))
+        if not isinstance(view, Markdown):
+            return
+        drawn, text = self._drawn.get(id(message), ""), message.text
+        if text == drawn:
+            return
+        self._drawn[id(message)] = text
+        if text.startswith(drawn):
+            await view.append(text[len(drawn) :])
+        else:
+            await view.update(text)
+
     def _changed(self, what: str, item: Any) -> None:
         self._changes.put_nowait((what, item))
         if what in ("usage", "mode"):
@@ -466,15 +485,15 @@ class HarnessTui(App[None]):
         if what == "reset":
             await log.remove_children()
             self._views.clear()
+            self._drawn.clear()
         elif what == "add":
             view = _view_for(item)
             self._views[id(item)] = view
-            await log.mount(view)
-        elif what == "append":
-            message, text = item
-            view = self._views.get(id(message))
             if isinstance(view, Markdown):
-                await view.append(text)
+                self._drawn[id(item)] = item.text
+            await log.mount(view)
+        elif what in ("append", "replace"):
+            await self._catch_up(item[0] if what == "append" else item)
         elif what == "row":
             view = self._views.get(id(item))
             if isinstance(view, ToolRowView):

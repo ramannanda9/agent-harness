@@ -168,3 +168,13 @@ def test_the_built_in_agent_is_importable_from_the_package():
 
     assert cli.DEFAULT_AGENT == "harness.default_agent:build_agent"
     assert callable(build_agent)
+
+
+def test_the_built_in_agent_streams_its_answer(monkeypatch, tmp_path):
+    import harness.default_agent as default_agent
+    from tests.test_acp_server import ScriptedLLM
+
+    monkeypatch.setenv("AH_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(default_agent, "_llm", lambda: ScriptedLLM())
+    agent = default_agent.build_agent()
+    assert agent._coordinator.config.stream_tokens is True

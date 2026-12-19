@@ -109,6 +109,7 @@ def build_agent() -> PersistentAgent:
             allowed_tools=list(tools),
             hitl_tools=list(tools),
             max_steps=12,
+            stream_tokens=True,  # the answer shows as it is written
         ),
         tools=tools,
         memory=memory,
