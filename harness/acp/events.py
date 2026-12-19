@@ -150,7 +150,8 @@ def partial_json_string(text: str, key: str) -> tuple[str, bool] | None:
 class EventMapper:
     """Maps one turn's events to ACP updates. ``root`` is the coordinator id.
 
-    With token streaming on (``AgentConfig.stream_tokens``), the coordinator's
+    With token streaming on (``AgentConfig.stream_tokens``, which the server
+    turns on for the coordinator unless ``stream_answer=False``), the coordinator's
     answer is sent as it is written: once a step's JSON says
     ``"action": "finish"``, the ``"answer"`` string is decoded as it grows.
     The first piece of each step carries ``_meta.harness.draft_start`` (a

@@ -1427,6 +1427,9 @@ that know the harness can call the `_harness/steer` extension directly.
 
 Notes:
 
+- The answer streams as it is written: the server turns on the coordinator's
+  `stream_tokens` (only its own mapper reads the token events). `--no-stream`,
+  or `HarnessAcpAgent(app, stream_answer=False)`, sends it whole at the end.
 - Anything that writes to stdout while the agent serves (a tool's `print`, a
   library, a subprocess) goes to stderr instead: stdout carries the protocol.
 - One turn runs at a time: a prompt for another session waits for the running

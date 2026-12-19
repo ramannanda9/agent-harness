@@ -102,7 +102,7 @@ def make_app(
             allowed_tools=["shell"],
             hitl_tools=["shell"] if gated else [],
             max_steps=4,
-            stream_tokens=hasattr(llm, "stream_complete"),
+            stream_tokens=False,  # the server turns it on
         ),
         tools={"shell": shell},
         memory=memory,
@@ -570,3 +570,10 @@ def test_a_new_step_starts_a_new_draft():
     assert first[0].field_meta["harness"]["draft_start"] is True
     assert second[0].field_meta["harness"]["draft_start"] is True
     assert "".join(c.content.text for c in second) == "second"
+
+
+@pytest.mark.parametrize("stream_answer", [True, False])
+def test_the_server_turns_on_answer_streaming_unless_told_not_to(stream_answer):
+    app = make_app(ScriptedLLM())
+    HarnessAcpAgent(app, stream_answer=stream_answer)
+    assert app._coordinator.config.stream_tokens is stream_answer
