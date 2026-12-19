@@ -359,3 +359,41 @@ def test_context_label_never_rounds_a_large_window_to_zero():
     assert context_label(4_200, 1_000_000) == "context 4.2k / 1M (0.4%)"
     assert context_label(150_000, 200_000) == "context 150k / 200k (75%)"
     assert context_label(900, 8_000) == "context 900 / 8k (11%)"
+
+
+async def _chunk(conversation, text, **harness):
+    await conversation.session_update(
+        "s",
+        schema.AgentMessageChunk(
+            content=schema.TextContentBlock(text=text), field_meta={"harness": harness}
+        ),
+    )
+
+
+async def test_a_streamed_answer_grows_and_a_new_finish_replaces_it():
+    seen = []
+    conversation = Conversation(lambda what, item: seen.append(what))
+    conversation.reset("s")
+    await _chunk(conversation, "Draft", draft_start=True)
+    await _chunk(conversation, " one")
+    [message] = conversation.items
+    assert message.text == "Draft one"
+    await _chunk(conversation, "Better", draft_start=True)  # the run didn't accept that finish
+    assert message.text == "Better" and seen[-1] == "replace"
+    await _chunk(conversation, " answer", answer="Better answer.")  # last piece: the whole answer
+    assert message.text == "Better answer."
+    assert conversation.items == [message]
+
+
+async def test_the_window_streams_the_answer_into_one_message():
+    from tests.test_acp_server import FINISH, StreamingLLM
+
+    answer = "# Result\n\nSome **bold** text and `code`."
+    app = HarnessTui(in_process(make_app(StreamingLLM({**FINISH, "answer": answer}), gated=False)))
+    async with app.run_test(size=(100, 40)) as pilot:
+        await until(pilot, app.ready.is_set)
+        await type_and_send(pilot, "go")
+        await finish_turn(pilot)
+        [message] = [i for i in app.conversation.items if getattr(i, "role", "") == "agent"]
+        assert message.text == answer
+        assert app.query(Markdown).last().source == answer

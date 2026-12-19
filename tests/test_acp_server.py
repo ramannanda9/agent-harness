@@ -8,6 +8,7 @@ permission round trips go through the protocol exactly as an editor's would.
 from __future__ import annotations
 
 import asyncio
+import json
 import socket
 from collections.abc import AsyncIterator
 from typing import Any
@@ -62,6 +63,16 @@ class ScriptedLLM:
         return self.responses.pop(0) if self.responses else FINISH
 
 
+class StreamingLLM(ScriptedLLM):
+    """Streams each ReAct response as its JSON text, a few characters at a time."""
+
+    async def stream_complete(self, system: Any, messages: Any, **kwargs: Any):
+        response = await self.complete(system, messages, **kwargs)
+        text = json.dumps(response)
+        for i in range(0, len(text), 3):
+            yield text[i : i + 3]
+
+
 class Shell:
     name = "shell"
     description = "run a command"
@@ -91,7 +102,7 @@ def make_app(
             allowed_tools=["shell"],
             hitl_tools=["shell"] if gated else [],
             max_steps=4,
-            stream_tokens=False,
+            stream_tokens=hasattr(llm, "stream_complete"),
         ),
         tools={"shell": shell},
         memory=memory,
@@ -539,3 +550,73 @@ async def test_served_on_stdio_with_tools_printing_to_stdout(tmp_path):
     errors = (tmp_path / "stderr").read_text()
     for line in ("stray print from a tool", "stray write", "stray fd write"):
         assert line in errors, f"{line!r} should have gone to stderr, not the protocol"
+
+
+async def test_the_answer_streams_as_it_is_written(wire):
+    answer = 'Two "quoted" lines:\nfirst \u00e9\nsecond 😀'
+    llm = StreamingLLM(
+        call("shell", command="ls"), {**FINISH, "thought": "wrap up", "answer": answer}
+    )
+    client = Client()
+    async with wire(make_app(llm, gated=False), client) as conn:
+        session = await conn.new_session(cwd="/tmp")
+        result = await conn.prompt(session_id=session.session_id, prompt=text("go"))
+    assert result.stop_reason == "end_turn"
+    kinds = [type(u).__name__ for _, u in client.updates]
+    chunks = [u for _, u in client.updates if isinstance(u, schema.AgentMessageChunk)]
+    assert len(chunks) > 3  # pieces, not one message
+    assert "".join(c.content.text for c in chunks) == answer  # shown once, whole
+    assert chunks[0].field_meta["harness"]["draft_start"] is True
+    assert chunks[-1].field_meta["harness"]["answer"] == answer
+    # The finish step's thought goes out ahead of the answer, and only once.
+    thoughts = [
+        u.content.text for _, u in client.updates if isinstance(u, schema.AgentThoughtChunk)
+    ]
+    assert thoughts.count("wrap up\n") == 1
+    assert kinds.index("AgentThoughtChunk", kinds.index("ToolCallProgress")) < kinds.index(
+        "AgentMessageChunk"
+    )
+
+
+async def test_tool_steps_stream_nothing(wire):
+    llm = StreamingLLM(call("shell", command="ls"))
+    client = Client()
+    async with wire(make_app(llm, gated=False), client) as conn:
+        session = await conn.new_session(cwd="/tmp")
+        await conn.prompt(session_id=session.session_id, prompt=text("go"))
+    chunks = [u for _, u in client.updates if isinstance(u, schema.AgentMessageChunk)]
+    assert "".join(c.content.text for c in chunks) == FINISH["answer"]
+    assert not any('"action"' in c.content.text for c in chunks)
+
+
+def _stream(mapper: EventMapper, agent_id: str, response: dict) -> list[Any]:
+    text = json.dumps(response)
+    updates: list[Any] = []
+    for i in range(0, len(text), 4):
+        updates += mapper.map(BusEvent.token_event(agent_id, token=text[i : i + 4]))
+    return updates
+
+
+def _messages(updates: list[Any]) -> list[Any]:
+    return [u for u in updates if isinstance(u, schema.AgentMessageChunk)]
+
+
+def test_only_a_finish_step_streams_its_answer():
+    mapper = EventMapper("coordinator")
+    not_finish = {"thought": "t", "action": "shell", "answer": "not yet"}
+    assert _messages(_stream(mapper, "coordinator", not_finish)) == []
+
+
+def test_a_sub_agent_finishing_streams_nothing():
+    mapper = EventMapper("coordinator")
+    assert _stream(mapper, "researcher", {**FINISH, "answer": "found it"}) == []
+
+
+def test_a_new_step_starts_a_new_draft():
+    mapper = EventMapper("coordinator")
+    first = _messages(_stream(mapper, "coordinator", {**FINISH, "answer": "first try"}))
+    mapper.map(BusEvent(type=EventType.CONTEXT, agent_id="coordinator", payload={}))
+    second = _messages(_stream(mapper, "coordinator", {**FINISH, "answer": "second"}))
+    assert first[0].field_meta["harness"]["draft_start"] is True
+    assert second[0].field_meta["harness"]["draft_start"] is True
+    assert "".join(c.content.text for c in second) == "second"
