@@ -276,11 +276,13 @@ class HarnessTui(App[None]):
         try:
             async with self._connect(self.conversation) as conn:
                 self.conn = conn
-                await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
-                if self._resume:
-                    await self._load(self._resume)
-                else:
-                    await self._new()
+                await conn.initialize(
+                    protocol_version=acp.PROTOCOL_VERSION,
+                    harness={"session_commands": True},  # we follow /switch, /new, /delete
+                )
+                await self._new()
+                if self._resume:  # the agent's own /switch: opens it, or starts it by that name
+                    await self._prompt(f"/switch {self._resume}")
                 self.ready.set()
                 await self._disconnect.wait()
         except Exception as exc:  # noqa: BLE001 — show it; the window stays readable
@@ -293,6 +295,16 @@ class HarnessTui(App[None]):
     async def _new(self) -> None:
         response = await self.conn.new_session(cwd=self._cwd)
         self._show_session(response.session_id, response.modes)
+
+    async def _follow(self, moved: tuple[str, str]) -> None:
+        """A command (/switch, /new, /delete) left the agent in another session: show it."""
+        session_id, reply = moved
+        try:
+            await self._load(session_id)
+        except acp.RequestError:  # nothing saved in it yet: an empty session
+            self.conversation.reset(session_id)
+        if reply:
+            self.conversation.add_notice("info", reply)
 
     async def _load(self, session_id: str) -> None:
         self.conversation.reset(session_id)
@@ -323,6 +335,11 @@ class HarnessTui(App[None]):
         if self.conn is None:
             self.conversation.add_notice("warning", "Not connected yet")
             return
+        if self.busy and text.startswith("/"):
+            self.conversation.add_notice(
+                "warning", f"{text.split()[0]} runs between turns", "Wait, or press Esc to cancel."
+            )
+            return
         if self.busy:
             # The agent reads it before its next step instead of after the turn.
             self.conversation.add_user(text, steer=True)
@@ -346,6 +363,10 @@ class HarnessTui(App[None]):
             )
             if response.stop_reason == "cancelled":
                 self.conversation.add_notice("warning", "Cancelled")
+            moved = self.conversation.moved_to
+            if moved is not None:
+                self.conversation.moved_to = None
+                await self._follow(moved)
         except Exception as exc:  # noqa: BLE001
             self.conversation.add_notice("error", "The turn failed", str(exc))
         finally:
@@ -354,24 +375,11 @@ class HarnessTui(App[None]):
             self._refresh_status()
 
     async def _client_command(self, text: str) -> bool:
-        name, _, arg = text[1:].partition(" ")
-        name = name.lower()
+        name = text[1:].partition(" ")[0].lower()
         if name in ("end", "quit"):
             self.exit()
             return True
-        if name == "new" and not arg.strip() and self.conn is not None:
-            await self._new()
-            return True
-        if name == "switch" and self.conn is not None:
-            if not arg.strip():
-                self.conversation.add_notice("warning", "Usage: /switch <session id>")
-            else:
-                try:
-                    await self._load(arg.strip())
-                except acp.RequestError as exc:
-                    self.conversation.add_notice("error", "Could not load the session", str(exc))
-            return True
-        return False
+        return False  # every other command is the agent's, /switch and /new included
 
     def _complete(self, text: str) -> str | None:
         if not text.startswith("/") or " " in text:

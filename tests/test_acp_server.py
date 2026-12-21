@@ -648,3 +648,46 @@ async def test_help_arrives_as_a_text_block(wire):
     [reply] = [u for _, u in client.updates if isinstance(u, schema.AgentMessageChunk)]
     assert reply.content.text.startswith("```text\n") and reply.content.text.endswith("\n```")
     assert reply.field_meta["harness"]["command"] == "/help"
+
+
+async def test_a_client_that_follows_sessions_gets_the_real_switch(wire):
+    client = Client()
+    async with wire(make_app(ScriptedLLM()), client) as conn:
+        await conn.initialize(protocol_version=1, harness={"session_commands": True})
+        session = await conn.new_session(cwd="/tmp")
+        await asyncio.sleep(0.2)  # the command list follows the response
+        await conn.prompt(session_id=session.session_id, prompt=text("/switch daily"))
+    [reply] = [u for _, u in client.updates if isinstance(u, schema.AgentMessageChunk)]
+    assert reply.field_meta["harness"] == {"command": "/switch", "session_id": "daily"}
+    assert "created session: daily" in reply.content.text
+    announced = [u for _, u in client.updates if isinstance(u, schema.AvailableCommandsUpdate)]
+    assert announced and "switch" in {c.name for c in announced[-1].available_commands}
+
+
+async def test_other_clients_keep_their_own_session_controls(wire):
+    client = Client()
+    async with wire(make_app(ScriptedLLM()), client) as conn:
+        await conn.initialize(protocol_version=1)
+        session = await conn.new_session(cwd="/tmp")
+        await conn.prompt(session_id=session.session_id, prompt=text("/switch daily"))
+    [reply] = [u for _, u in client.updates if isinstance(u, schema.AgentMessageChunk)]
+    assert "handled by your client" in reply.content.text
+    assert reply.field_meta["harness"]["session_id"] == session.session_id
+
+
+async def test_a_command_during_a_turn_is_not_steering(wire):
+    llm = ScriptedLLM(call("shell", command="ls"), call("shell", command="pwd"))
+    llm.gate = asyncio.Event()
+    client = Client()
+    async with wire(make_app(llm, gated=False), client) as conn:
+        session = await conn.new_session(cwd="/tmp")
+        first = asyncio.create_task(conn.prompt(session_id=session.session_id, prompt=text("go")))
+        while len(llm.react_calls) < 2:
+            await asyncio.sleep(0.01)
+        reply = await conn.prompt(session_id=session.session_id, prompt=text("/usage"))
+        llm.gate.set()
+        await asyncio.wait_for(first, 5)
+    assert reply.stop_reason == "end_turn"
+    assert any("runs between turns" in n.title for n in client.of("notice"))
+    assert not any("/usage" in str(m) for m in llm.react_calls[-1])
+    assert not any(n.title == "Steered" for n in client.of("notice"))

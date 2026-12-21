@@ -410,3 +410,70 @@ async def test_help_shows_one_command_per_line():
         shown = app.query(Markdown).last()
         lines = [ln for ln in str(shown.query_one("MarkdownFence").code).splitlines() if ln.strip()]
         assert len(lines) > 3
+
+
+async def test_switch_to_a_name_starts_that_session_and_comes_back_to_it():
+    app = HarnessTui(in_process(make_app(ScriptedLLM(), gated=False)))
+    async with app.run_test(size=(100, 40)) as pilot:
+        await until(pilot, app.ready.is_set)
+        first = app.conversation.session_id
+        await type_and_send(pilot, "/switch daily")
+        await until(pilot, lambda: app.conversation.session_id == "daily")
+        assert "created session: daily" in " ".join(texts(app, "notice"))
+        await type_and_send(pilot, "standup notes")
+        await finish_turn(pilot)
+
+        await type_and_send(pilot, "/new")
+        await until(pilot, lambda: app.conversation.session_id not in ("daily", first))
+        await type_and_send(pilot, "/switch daily")  # exists now: opens it, doesn't make another
+        await until(pilot, lambda: texts(app, "user") == ["› standup notes"])
+        assert app.conversation.session_id == "daily"
+
+
+async def test_a_switch_without_a_name_keeps_the_window():
+    app = HarnessTui(in_process(make_app(ScriptedLLM(), gated=False)))
+    async with app.run_test(size=(100, 40)) as pilot:
+        await until(pilot, app.ready.is_set)
+        before = app.conversation.session_id
+        await type_and_send(pilot, "/switch")  # no name: the agent's usage, same session
+        await finish_turn(pilot)
+        assert "usage: /switch" in app.query(Markdown).last().source
+        assert app.conversation.session_id == before
+
+
+async def test_session_flag_opens_or_starts_a_named_session():
+    app = HarnessTui(in_process(make_app(ScriptedLLM(), gated=False)), session_id="daily")
+    async with app.run_test(size=(100, 40)) as pilot:
+        await until(pilot, app.ready.is_set)
+        assert app.conversation.session_id == "daily"
+
+
+async def test_a_command_waits_for_the_turn_instead_of_steering_it():
+    llm = ScriptedLLM(call("shell", command="ls"))
+    llm.gate = asyncio.Event()
+    llm.responses.append(call("shell", command="pwd"))
+    app = HarnessTui(in_process(make_app(llm, gated=False)))
+    async with app.run_test(size=(100, 40)) as pilot:
+        await until(pilot, app.ready.is_set)
+        await type_and_send(pilot, "look around")
+        await until(pilot, lambda: len(llm.react_calls) >= 2)
+        await type_and_send(pilot, "/switch daily")
+        assert any("runs between turns" in n for n in texts(app, "notice"))
+        assert texts(app, "steer") == [], "not shown as guidance, not sent"
+        llm.gate.set()
+        await finish_turn(pilot)
+        assert app.conversation.session_id != "daily"
+        assert not any("/switch" in str(m) for m in llm.react_calls[-1])
+
+
+async def test_delete_the_current_session_moves_to_default():
+    app = HarnessTui(in_process(make_app(ScriptedLLM(), gated=False)))
+    async with app.run_test(size=(100, 40)) as pilot:
+        await until(pilot, app.ready.is_set)
+        await type_and_send(pilot, "/switch scratch")
+        await until(pilot, lambda: app.conversation.session_id == "scratch")
+        await type_and_send(pilot, "note")
+        await finish_turn(pilot)
+        await type_and_send(pilot, "/delete confirm")
+        await until(pilot, lambda: app.conversation.session_id == "default")
+        assert "deleted session scratch" in " ".join(texts(app, "notice"))

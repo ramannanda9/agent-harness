@@ -85,6 +85,7 @@ class HarnessAcpAgent:
         self._turn_lock = asyncio.Lock()
         self._active: tuple[str, EventMapper] | None = None  # session + mapper of the running turn
         self._background: set[asyncio.Task[Any]] = set()
+        self._session_commands = False
         self._install_approvers()
 
     # ── connection ──────────────────────────────────────────────────────────
@@ -99,6 +100,9 @@ class HarnessAcpAgent:
         client_info: Any = None,
         **kwargs: Any,
     ) -> schema.InitializeResponse:
+        # A client that follows _meta.harness.session_id (the harness's own)
+        # gets the real /switch, /new and /delete; others use their session UI.
+        self._session_commands = bool((kwargs.get("harness") or {}).get("session_commands"))
         return schema.InitializeResponse(
             protocol_version=min(protocol_version, acp.PROTOCOL_VERSION),
             agent_capabilities=schema.AgentCapabilities(
@@ -165,6 +169,16 @@ class HarnessAcpAgent:
         text = _prompt_text(prompt)
         running = self._turns.get(session_id)
         if running is not None and not running.done():
+            if text.startswith("/"):  # a command, not guidance for the model
+                await self._send(
+                    session_id,
+                    schema.SessionUpdateNotice(
+                        severity="warning",
+                        title=f"{text.split()[0]} runs between turns",
+                        description="Wait for this turn, or cancel it first.",
+                    ),
+                )
+                return schema.PromptResponse(stop_reason="end_turn")
             # Typed while the turn runs: guide it rather than queue behind it.
             self._app.steer(text)
             return schema.PromptResponse(stop_reason=await _outcome(running))
@@ -229,19 +243,21 @@ class HarnessAcpAgent:
 
     async def _run_command(self, session_id: str, text: str) -> bool:
         command = text.split(maxsplit=1)[0].lower()
-        if command in _CLIENT_OWNED_COMMANDS:
+        now = session_id
+        if command in self._client_owned():
             reply = f"{command} is handled by your client's session controls here."
         else:
             result = await self._commands.handle(text, session_id=session_id)
             if not result.handled:
                 return False
-            reply = result.text
-        if reply:
+            reply, now = result.text, result.session_id or session_id
+        if reply or now != session_id:
+            # session_id: the session the command left you in (/switch, /new, /delete).
             await self._send(
                 session_id,
                 schema.AgentMessageChunk(
                     content=text_block(_as_plain_text(reply)),
-                    field_meta={"harness": {"command": command}},
+                    field_meta={"harness": {"command": command, "session_id": now}},
                 ),
             )
         if command == "/plan":
@@ -336,6 +352,9 @@ class HarnessAcpAgent:
     async def _send(self, session_id: str, update: Any) -> None:
         await self._conn.session_update(session_id=session_id, update=update)
 
+    def _client_owned(self) -> frozenset[str]:
+        return frozenset({"/end"}) if self._session_commands else _CLIENT_OWNED_COMMANDS
+
     async def _exists(self, session_id: str) -> bool:
         return any(s.session_id == session_id for s in await self._app.list_sessions())
 
@@ -358,7 +377,7 @@ class HarnessAcpAgent:
                 else None,
             )
             for spec in slash_command_specs()
-            if spec.name not in _CLIENT_OWNED_COMMANDS
+            if spec.name not in self._client_owned()
         ]
         await self._send(session_id, schema.AvailableCommandsUpdate(available_commands=commands))
 

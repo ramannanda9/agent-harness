@@ -80,6 +80,14 @@ def _text(content: Any) -> str:
     return getattr(content, "text", "") or ""
 
 
+def _strip_fence(text: str) -> str:
+    """A command reply's text, without the ```text block it is sent in."""
+    lines = text.strip().splitlines()
+    if len(lines) >= 2 and lines[0].startswith("```") and lines[-1].strip("`") == "":
+        return "\n".join(lines[1:-1])
+    return text.strip()
+
+
 def _harness_meta(update: Any) -> dict[str, Any]:
     meta = getattr(update, "field_meta", None) or {}
     harness = meta.get("harness") if isinstance(meta, dict) else None
@@ -100,6 +108,8 @@ class Conversation:
         self.usage: tuple[int, int] | None = None  # tokens in context, window size
         self.asking: PermissionAsk | None = None
         self._agent_message: Message | None = None  # the answer being streamed
+        # A command moved the agent to another session: (that session, its reply).
+        self.moved_to: tuple[str, str] | None = None
 
     # ── what the UI calls ───────────────────────────────────────────────────
 
@@ -189,6 +199,10 @@ class Conversation:
     def _on_agent_message_chunk(self, update: Any) -> None:
         text = _text(update.content)
         meta = _harness_meta(update)
+        moved = meta.get("session_id") if meta.get("command") else None
+        if moved and moved != self.session_id:
+            self.moved_to = (moved, _strip_fence(text))
+            return
         whole = meta.get("answer")  # the server's last piece carries the full answer
         if self._agent_message is None:
             self._agent_message = self._add(Message("agent", whole if whole is not None else text))
