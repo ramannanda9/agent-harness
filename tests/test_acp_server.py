@@ -505,6 +505,19 @@ async def test_sessions_list_and_load_replays_the_transcript(wire):
     ]
 
 
+async def test_opening_a_session_saves_nothing_until_a_prompt(wire):
+    app = make_app(ScriptedLLM(), gated=False)
+    async with wire(app, Client()) as conn:
+        session = await conn.new_session(cwd="/work")
+        await asyncio.sleep(0.1)  # the commands announcement has gone out too
+        assert (await conn.list_sessions()).sessions == []
+        with pytest.raises(acp.RequestError):
+            await conn.load_session(cwd="/work", session_id=session.session_id)
+        await conn.prompt(session_id=session.session_id, prompt=text("hello"))
+        [info] = (await conn.list_sessions()).sessions
+    assert info.session_id == session.session_id
+
+
 async def test_an_agent_with_its_own_approver_keeps_it():
     async def mine(req):  # pragma: no cover — never asked here
         raise AssertionError

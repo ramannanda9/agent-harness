@@ -123,7 +123,9 @@ class HarnessAcpAgent:
         session_id = uuid.uuid4().hex
         self._cwd[session_id] = cwd
         self._after_response(self._announce, session_id)
-        return schema.NewSessionResponse(session_id=session_id, modes=await self._modes(session_id))
+        # Nothing is saved until the first prompt: opening a window shouldn't leave an
+        # empty session behind. A new session starts with plan mode off.
+        return schema.NewSessionResponse(session_id=session_id, modes=_modes_state(plan=False))
 
     async def load_session(
         self, cwd: str, session_id: str, **kwargs: Any
@@ -356,13 +358,10 @@ class HarnessAcpAgent:
         return frozenset({"/end"}) if self._session_commands else _CLIENT_OWNED_COMMANDS
 
     async def _exists(self, session_id: str) -> bool:
-        return any(s.session_id == session_id for s in await self._app.list_sessions())
+        return await self._app.session_exists(session_id)
 
     async def _modes(self, session_id: str) -> schema.SessionModeState:
-        plan = await self._app.plan_mode_enabled(session_id)
-        return schema.SessionModeState(
-            current_mode_id="plan" if plan else "default", available_modes=list(_MODES)
-        )
+        return _modes_state(plan=await self._app.plan_mode_enabled(session_id))
 
     async def _announce(self, session_id: str) -> None:
         """Tell the client which slash commands this agent takes."""
@@ -440,3 +439,9 @@ def _prompt_text(blocks: list[Any]) -> str:
             uri = getattr(resource, "uri", "")
             parts.append(f"{uri}:\n{text}" if text is not None else uri)
     return "\n\n".join(p for p in parts if p).strip()
+
+
+def _modes_state(*, plan: bool) -> schema.SessionModeState:
+    return schema.SessionModeState(
+        current_mode_id="plan" if plan else "default", available_modes=list(_MODES)
+    )
