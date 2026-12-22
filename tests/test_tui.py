@@ -399,6 +399,29 @@ async def test_the_window_streams_the_answer_into_one_message():
         assert app.query(Markdown).last().source == answer
 
 
+async def test_a_follow_up_answer_does_not_replace_the_first():
+    from tests.test_acp_server import FINISH, StreamingLLM
+
+    llm = StreamingLLM(
+        call("shell", command="ls"),
+        {**FINISH, "answer": "All files."},
+        {**FINISH, "answer": "Hidden files."},
+    )
+    llm.gate = asyncio.Event()  # holds the last step, too late for steering to be read
+    app = HarnessTui(in_process(make_app(llm, gated=False)))
+    async with app.run_test(size=(100, 40)) as pilot:
+        await until(pilot, app.ready.is_set)
+        await type_and_send(pilot, "list files")
+        await until(pilot, lambda: len(llm.react_calls) == 2)
+        await type_and_send(pilot, "only hidden ones")
+        await pilot.pause(0.05)
+        llm.gate.set()
+        await finish_turn(pilot)
+        answers = [i.text for i in app.conversation.items if getattr(i, "role", "") == "agent"]
+        assert answers == ["All files.", "Hidden files."]
+        assert [m.source for m in app.query(Markdown)] == answers
+
+
 async def test_help_shows_one_command_per_line():
     app = HarnessTui(in_process(make_app(ScriptedLLM(), gated=False)))
     async with app.run_test(size=(100, 50)) as pilot:

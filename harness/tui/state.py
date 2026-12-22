@@ -213,6 +213,8 @@ class Conversation:
         else:
             self._agent_message.text += text
             self.listener("append", (self._agent_message, text))
+        if whole is not None:
+            self._agent_message = None  # complete: a follow-up turn's answer is a new message
 
     def _set_answer(self, text: str) -> None:
         message = self._agent_message
