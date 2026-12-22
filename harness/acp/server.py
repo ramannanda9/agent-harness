@@ -32,6 +32,7 @@ import contextlib
 import importlib.metadata
 import logging
 import os
+import re
 import uuid
 from typing import Any, Literal
 
@@ -67,7 +68,14 @@ _PLAN_APPROVE, _PLAN_REJECT = "approve_plan", "reject_plan"
 class HarnessAcpAgent:
     """An ACP agent backed by a ``PersistentAgent``. Serve it with :func:`serve`."""
 
-    def __init__(self, app: PersistentAgent, *, name: str = "agent-harness") -> None:
+    def __init__(
+        self, app: PersistentAgent, *, name: str = "agent-harness", stream_answer: bool = True
+    ) -> None:
+        """``stream_answer`` turns on the coordinator's ``stream_tokens``, so the
+        answer reaches the client as it is written; pass False to send it whole
+        when the turn ends. Token events go only to this server's mapper."""
+        if stream_answer:
+            app._coordinator.config.stream_tokens = True
         self._app = app
         self._name = name
         self._conn: Any = None
@@ -77,6 +85,7 @@ class HarnessAcpAgent:
         self._turn_lock = asyncio.Lock()
         self._active: tuple[str, EventMapper] | None = None  # session + mapper of the running turn
         self._background: set[asyncio.Task[Any]] = set()
+        self._session_commands = False
         self._install_approvers()
 
     # ── connection ──────────────────────────────────────────────────────────
@@ -91,6 +100,9 @@ class HarnessAcpAgent:
         client_info: Any = None,
         **kwargs: Any,
     ) -> schema.InitializeResponse:
+        # A client that follows _meta.harness.session_id (the harness's own)
+        # gets the real /switch, /new and /delete; others use their session UI.
+        self._session_commands = bool((kwargs.get("harness") or {}).get("session_commands"))
         return schema.InitializeResponse(
             protocol_version=min(protocol_version, acp.PROTOCOL_VERSION),
             agent_capabilities=schema.AgentCapabilities(
@@ -111,7 +123,9 @@ class HarnessAcpAgent:
         session_id = uuid.uuid4().hex
         self._cwd[session_id] = cwd
         self._after_response(self._announce, session_id)
-        return schema.NewSessionResponse(session_id=session_id, modes=await self._modes(session_id))
+        # Nothing is saved until the first prompt: opening a window shouldn't leave an
+        # empty session behind. A new session starts with plan mode off.
+        return schema.NewSessionResponse(session_id=session_id, modes=_modes_state(plan=False))
 
     async def load_session(
         self, cwd: str, session_id: str, **kwargs: Any
@@ -157,6 +171,16 @@ class HarnessAcpAgent:
         text = _prompt_text(prompt)
         running = self._turns.get(session_id)
         if running is not None and not running.done():
+            if text.startswith("/"):  # a command, not guidance for the model
+                await self._send(
+                    session_id,
+                    schema.SessionUpdateNotice(
+                        severity="warning",
+                        title=f"{text.split()[0]} runs between turns",
+                        description="Wait for this turn, or cancel it first.",
+                    ),
+                )
+                return schema.PromptResponse(stop_reason="end_turn")
             # Typed while the turn runs: guide it rather than queue behind it.
             self._app.steer(text)
             return schema.PromptResponse(stop_reason=await _outcome(running))
@@ -221,15 +245,23 @@ class HarnessAcpAgent:
 
     async def _run_command(self, session_id: str, text: str) -> bool:
         command = text.split(maxsplit=1)[0].lower()
-        if command in _CLIENT_OWNED_COMMANDS:
+        now = session_id
+        if command in self._client_owned():
             reply = f"{command} is handled by your client's session controls here."
         else:
             result = await self._commands.handle(text, session_id=session_id)
             if not result.handled:
                 return False
-            reply = result.text
-        if reply:
-            await self._send(session_id, schema.AgentMessageChunk(content=text_block(reply)))
+            reply, now = result.text, result.session_id or session_id
+        if reply or now != session_id:
+            # session_id: the session the command left you in (/switch, /new, /delete).
+            await self._send(
+                session_id,
+                schema.AgentMessageChunk(
+                    content=text_block(_as_plain_text(reply)),
+                    field_meta={"harness": {"command": command, "session_id": now}},
+                ),
+            )
         if command == "/plan":
             mode = "plan" if await self._app.plan_mode_enabled(session_id) else "default"
             await self._send(session_id, schema.CurrentModeUpdate(current_mode_id=mode))
@@ -322,14 +354,14 @@ class HarnessAcpAgent:
     async def _send(self, session_id: str, update: Any) -> None:
         await self._conn.session_update(session_id=session_id, update=update)
 
+    def _client_owned(self) -> frozenset[str]:
+        return frozenset({"/end"}) if self._session_commands else _CLIENT_OWNED_COMMANDS
+
     async def _exists(self, session_id: str) -> bool:
-        return any(s.session_id == session_id for s in await self._app.list_sessions())
+        return await self._app.session_exists(session_id)
 
     async def _modes(self, session_id: str) -> schema.SessionModeState:
-        plan = await self._app.plan_mode_enabled(session_id)
-        return schema.SessionModeState(
-            current_mode_id="plan" if plan else "default", available_modes=list(_MODES)
-        )
+        return _modes_state(plan=await self._app.plan_mode_enabled(session_id))
 
     async def _announce(self, session_id: str) -> None:
         """Tell the client which slash commands this agent takes."""
@@ -344,7 +376,7 @@ class HarnessAcpAgent:
                 else None,
             )
             for spec in slash_command_specs()
-            if spec.name not in _CLIENT_OWNED_COMMANDS
+            if spec.name not in self._client_owned()
         ]
         await self._send(session_id, schema.AvailableCommandsUpdate(available_commands=commands))
 
@@ -361,6 +393,18 @@ class HarnessAcpAgent:
         task = asyncio.create_task(later())
         self._background.add(task)
         task.add_done_callback(self._background.discard)
+
+
+def _as_plain_text(reply: str) -> str:
+    """A command's reply is plain text with aligned columns; clients draw
+    messages as Markdown, which would join its lines. Several lines go out
+    as a text block, with a fence longer than any backtick run inside."""
+    reply = reply.rstrip()
+    if "\n" not in reply:
+        return reply
+    longest = max((len(run) for run in re.findall(r"`+", reply)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return f"{fence}text\n{reply}\n{fence}"
 
 
 def _version() -> str:
@@ -395,3 +439,9 @@ def _prompt_text(blocks: list[Any]) -> str:
             uri = getattr(resource, "uri", "")
             parts.append(f"{uri}:\n{text}" if text is not None else uri)
     return "\n\n".join(p for p in parts if p).strip()
+
+
+def _modes_state(*, plan: bool) -> schema.SessionModeState:
+    return schema.SessionModeState(
+        current_mode_id="plan" if plan else "default", available_modes=list(_MODES)
+    )

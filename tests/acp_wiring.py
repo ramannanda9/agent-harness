@@ -23,3 +23,11 @@ class LoudShell:
 
 def build():
     return make_app(ScriptedLLM(call("shell", command="ls")), LoudShell(), gated=False)
+
+
+def build_from_env():
+    """Answers with what the environment told it, as the example reads AH_PROVIDER."""
+    from tests.test_acp_server import FINISH
+
+    answer = {**FINISH, "answer": f"provider={os.environ.get('AH_PROVIDER', 'unset')}"}
+    return make_app(ScriptedLLM(answer), gated=False)
