@@ -28,7 +28,7 @@ sits inside `messages` as the first message). For orchestrator/memory paths
 adapter prepends it as a "system" role message when provided.
 
 Install:
-    pip install -e ".[openai]"
+    pip install "react-agent-harness[openai]"
 
 Usage:
     from harness.llm.openai import OpenAILLM
@@ -127,7 +127,7 @@ class OpenAILLM:
             from openai import AsyncOpenAI
         except ImportError as e:
             raise ImportError(
-                'openai package not installed. Run: pip install -e ".[openai]"'
+                'openai package not installed. Run: pip install "react-agent-harness[openai]"'
             ) from e
 
         self._client = AsyncOpenAI(

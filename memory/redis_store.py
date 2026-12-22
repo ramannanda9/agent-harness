@@ -9,7 +9,7 @@ so a roundtripped value is not guaranteed to match the original Python type
 — it's the best-effort string form of it.
 
 Install:
-    pip install -e ".[redis]"
+    pip install "react-agent-harness[redis]"
 
 Usage:
     import redis.asyncio as redis

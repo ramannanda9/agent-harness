@@ -37,7 +37,7 @@ schedule. When `set_budget(guard)` is called (typically by AgentRuntime),
 the adapter forwards computed costs to the guard's `add_cost()` method.
 
 Install:
-    pip install -e ".[anthropic]"
+    pip install "react-agent-harness[anthropic]"
 
 Usage:
     from harness.llm.anthropic import AnthropicLLM
@@ -147,7 +147,7 @@ class AnthropicLLM:
             import anthropic
         except ImportError as e:
             raise ImportError(
-                'anthropic package not installed. Run: pip install -e ".[anthropic]"'
+                'anthropic package not installed. Run: pip install "react-agent-harness[anthropic]"'
             ) from e
 
         resolved_key = api_key or os.environ.get("ANTHROPIC_API_KEY")

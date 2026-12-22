@@ -21,7 +21,7 @@ Span hierarchy:
       └── [synthesis]
 
 Install:
-    pip install -e ".[otel]"
+    pip install "react-agent-harness[otel]"
 
 Jaeger (local):
     docker run -d --name jaeger -p 16686:16686 -p 4318:4318 \\
@@ -67,7 +67,7 @@ class OTELHook:
             )
         except ImportError as e:
             raise ImportError(
-                'opentelemetry packages not installed. Run: pip install -e ".[otel]"'
+                'opentelemetry packages not installed. Run: pip install "react-agent-harness[otel]"'
             ) from e
 
         resource = Resource.create({"service.name": service_name})

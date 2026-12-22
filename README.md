@@ -10,6 +10,13 @@ Config-driven — register tools and agents, run any goal. No subclassing.
 ## Install
 
 ```bash
+pip install react-agent-harness                      # the core package
+pip install "react-agent-harness[tui,anthropic]"     # agent-harness chat, with an Anthropic API key
+```
+
+From a checkout, for development and the examples:
+
+```bash
 pip install -e ".[dev]"                              # core + tests + lint
 pip install -e ".[openai,http,dev]"                  # OpenAI adapter + HTTPFetch tool
 pip install -e ".[lance,redis,dev]"                  # LanceDB + Redis durable memory
@@ -1378,7 +1385,7 @@ function that returns it (or an awaitable of it, or an async context manager
 yielding it, for wiring that owns MCP connections).
 
 ```bash
-pip install -e ".[acp]"
+pip install "react-agent-harness[acp,anthropic]"
 agent-harness serve                          # the built-in agent: what a client runs
 agent-harness serve myapp.wiring:build_agent # your own agent
 ```
@@ -1390,6 +1397,8 @@ its model with `--provider` (or `AH_PROVIDER`): `anthropic` (default) or
 `openai` with an API key, or `openai-codex` / `claude-code` with your own login
 from `agent-harness login …`, for running it yourself. Anything you ship to
 other people should use an API key. `--model` (or `AH_MODEL`) picks the model.
+Each provider needs its extra next to `acp` or `tui`: `anthropic`, `openai`, or
+`http` for the two logins.
 
 In Zed, add it under `agent_servers` in `settings.json`:
 
@@ -1422,7 +1431,8 @@ What the client sees:
 
 **Steering.** A message sent while a turn is running guides that turn instead
 of queueing behind it: it is read before the turn's next step
-(`PersistentAgent.steer`), and its prompt answers when the turn ends. Clients
+(`PersistentAgent.steer`), and its prompt answers when the turn ends. Sent too
+late to be read, it runs as a follow-up turn; cancelling discards it. Clients
 that know the harness can call the `_harness/steer` extension directly.
 
 Notes:
@@ -1445,8 +1455,8 @@ starts the agent as its own process, so the window only draws and the agent
 only works:
 
 ```bash
-pip install -e ".[tui]"
-agent-harness chat                                  # the built-in agent
+pip install "react-agent-harness[tui,anthropic]"    # or [tui,openai]; [tui,http] for a login
+agent-harness chat                                  # the built-in agent (ANTHROPIC_API_KEY)
 agent-harness chat --provider claude-code           # with your Claude Code login
 agent-harness chat --session <id>                   # reopen a session
 agent-harness chat myapp.wiring:build_agent         # your own agent

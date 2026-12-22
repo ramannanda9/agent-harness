@@ -49,7 +49,7 @@ async def embed_query(embedder: Embedder, texts: list[str]) -> list[list[float]]
 class LocalEmbedder:
     """
     sentence-transformers — zero API cost, runs on CPU.
-    pip install "agent-harness[embed]"
+    pip install "react-agent-harness[embed]"
     First use downloads the model (~90MB for MiniLM). Calls run in an executor.
 
     `dim` comes from the model itself, so any sentence-transformers model works.

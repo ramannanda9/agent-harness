@@ -312,7 +312,7 @@ class OpenAICodexOAuthClient:
                 import httpx
             except ImportError as e:
                 raise ImportError(
-                    'httpx package not installed. Run: pip install -e ".[http]"'
+                    'httpx package not installed. Run: pip install "react-agent-harness[http]"'
                 ) from e
             self._client = httpx.AsyncClient(timeout=self.timeout_seconds)
         return self._client
@@ -434,7 +434,7 @@ class AnthropicClaudeCodeOAuthClient:
                 import httpx
             except ImportError as e:
                 raise ImportError(
-                    'httpx package not installed. Run: pip install -e ".[http]"'
+                    'httpx package not installed. Run: pip install "react-agent-harness[http]"'
                 ) from e
             self._client = httpx.AsyncClient(timeout=self.timeout_seconds)
         return self._client
