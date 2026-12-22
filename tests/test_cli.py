@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from harness import cli
 from harness.llm.auth import OAuthCredential
@@ -180,3 +181,17 @@ def test_cli_serve_can_send_the_answer_whole(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["agent-harness", "serve", "--no-stream"])
     assert cli.main() == 0
     assert seen["argv"] == [cli.DEFAULT_AGENT, "--name", "agent-harness", "--no-stream"]
+
+
+def test_install_hints_work_without_a_checkout():
+    """Someone who installed from PyPI can run every hint the package prints."""
+    root = Path(__file__).parent.parent
+    hints = [
+        (path.name, line.strip())
+        for package in ("harness", "memory", "agents")
+        for path in (root / package).rglob("*.py")
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if "pip install" in line and "[" in line
+    ]
+    assert hints
+    assert [h for h in hints if "react-agent-harness[" not in h[1]] == []
