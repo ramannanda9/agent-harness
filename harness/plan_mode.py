@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import AsyncIterator, Callable
+import logging
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from agents.base import BaseAgent, _parse_action_json
 from harness.events import BusEvent
+
+if TYPE_CHECKING:
+    from harness.hitl import PlanApprovalResponse
+
+logger = logging.getLogger(__name__)
 
 # When ``SessionState.plan_mode_enabled`` is True, ``PersistentAgent.chat``
 # asks the coordinator's LLM for a structured plan before any tools run,
@@ -79,6 +86,33 @@ _PLAN_CORRECTION_HINT = (
 _PLAN_REVISION_LIMIT = 3
 
 
+PlanApprover = Callable[[dict[str, Any], int], Awaitable["PlanApprovalResponse"]]
+
+
+async def _ask_plan_approver(
+    approver: PlanApprover, plan: dict[str, Any], revision: int, guard: Any
+) -> PlanApprovalResponse:
+    """Ask a caller-supplied plan approver. Fails closed: no answer is a rejection."""
+    from harness.hitl import PlanApprovalResponse  # noqa: PLC0415
+
+    if guard is not None:
+        guard.suspend()
+    try:
+        response = await approver(plan, revision)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — any failure to get an answer is a "no"
+        logger.warning("plan approver failed: %r; rejecting", exc)
+        return PlanApprovalResponse(approved=False)
+    finally:
+        if guard is not None:
+            guard.resume()
+    if not isinstance(response, PlanApprovalResponse):
+        logger.warning("plan approver returned %r; rejecting", type(response).__name__)
+        return PlanApprovalResponse(approved=False)
+    return response
+
+
 @dataclass(frozen=True)
 class PlanDecision:
     approved_plan: dict[str, Any] | None
@@ -94,10 +128,14 @@ class PlanModeController:
         coordinator: BaseAgent,
         llm: Callable[[], Any],
         tool_names: Callable[[], list[str]],
+        plan_approver: PlanApprover | None = None,
     ) -> None:
         self._coordinator = coordinator
         self._llm = llm
         self._tool_names = tool_names
+        # Asked instead of the terminal prompt when set (an editor or other
+        # client answering over a protocol). Takes the plan and its revision.
+        self.plan_approver = plan_approver
 
     async def run(
         self,
@@ -133,13 +171,18 @@ class PlanModeController:
                 revision=revision,
             )
 
-            response = await request_plan_approval(
-                summary=candidate_plan.get("summary", ""),
-                step_count=len(candidate_plan.get("steps", [])),
-                dynamic_step_count=_dynamic_step_count(candidate_plan),
-                agent_id=self._coordinator.config.agent_id,
-                guard=guard,
-            )
+            if self.plan_approver is not None:
+                response = await _ask_plan_approver(
+                    self.plan_approver, candidate_plan, revision, guard
+                )
+            else:
+                response = await request_plan_approval(
+                    summary=candidate_plan.get("summary", ""),
+                    step_count=len(candidate_plan.get("steps", [])),
+                    dynamic_step_count=_dynamic_step_count(candidate_plan),
+                    agent_id=self._coordinator.config.agent_id,
+                    guard=guard,
+                )
             if response.approved:
                 yield PlanDecision(approved_plan=candidate_plan, rejected=False)
                 return
