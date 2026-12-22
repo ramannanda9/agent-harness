@@ -36,7 +36,7 @@ Wire it up with your own selector callable that returns a key from the
         routes={
             "default":      OpenAILLM(model="gpt-4o-mini"),
             "vision":       OpenAILLM(model="gpt-4o"),
-            "long_context": AnthropicLLM(model="claude-sonnet-4-6"),
+            "long_context": AnthropicLLM(model="claude-sonnet-5-6"),
         },
         selector=my_capability_selector,
         default_route="default",

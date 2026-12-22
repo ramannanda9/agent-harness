@@ -41,7 +41,7 @@ Install:
 
 Usage:
     from harness.llm.anthropic import AnthropicLLM
-    llm = AnthropicLLM(model="claude-sonnet-4-6")  # reads ANTHROPIC_API_KEY
+    llm = AnthropicLLM(model="claude-sonnet-5-6")  # reads ANTHROPIC_API_KEY
 """
 
 from __future__ import annotations
@@ -69,16 +69,13 @@ logger = logging.getLogger(__name__)
 # Context includes input and output; reserve ``max_tokens`` plus safety slack
 # when calculating the input budget.
 _ANTHROPIC_CONTEXT_WINDOWS: dict[str, int] = {
-    # https://platform.claude.com/docs/en/models/sonnet-5-5/overview
-    "claude-sonnet-5-5": 1_000_000,
-    "claude-sonnet-4-6": 200_000,
-    "claude-sonnet-4": 200_000,
-    "claude-opus-4": 200_000,
-    "claude-haiku-4": 200_000,
-    "claude-3-7-sonnet": 200_000,
-    "claude-3-5-sonnet": 200_000,
-    "claude-3-5-haiku": 200_000,
-    "claude-3-opus": 200_000,
+    # The 5.x series; a prefix covers its point releases (claude-sonnet-5-6, ...).
+    # https://platform.claude.com/docs/en/models/overview
+    "claude-fable-5": 1_000_000,
+    "claude-mythos-5": 1_000_000,
+    "claude-opus-5": 1_000_000,
+    "claude-sonnet-5": 1_000_000,
+    "claude-haiku-5": 1_000_000,
 }
 _ANTHROPIC_CONTEXT_WINDOW_FALLBACK = 8_000
 _ANTHROPIC_TOKEN_BUDGET_SAFETY = 512
@@ -135,13 +132,11 @@ class AnthropicLLM:
     def __init__(
         self,
         *,
-        model: str = "claude-sonnet-5-5",
+        model: str = "claude-sonnet-5-6",
         api_key: str | None = None,  # falls back to ANTHROPIC_API_KEY env
-        # Generous default — matches OpenAILLM's max_completion_tokens=4096.
-        # ReAct ``thought`` fields + finish answers were getting clipped at
-        # 1024 once observations grew large; 4096 leaves comfortable headroom
-        # while staying below Claude 3.5 / 3.7's per-call output ceilings.
-        max_tokens: int = 4096,
+        # Thinking counts toward this and is always on in the current models, so
+        # leave room for it as well as the ReAct ``thought`` and finish answer.
+        max_tokens: int = 16_000,
         cost_fn: Callable[[dict], float] | None = None,
         prompt_caching: bool = True,
         # Explicit context window override; see ``_lookup_anthropic_context_window``.

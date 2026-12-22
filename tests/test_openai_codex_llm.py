@@ -69,6 +69,9 @@ def test_codex_context_defaults_to_model_limit_and_reserves_output():
     llm = OpenAICodexLLM(credential_provider=_Creds())
     assert llm.context_window == 1_050_000
     assert llm.input_token_budget == 1_050_000 - 4096 - 512
+    for model in ("gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra"):
+        llm = OpenAICodexLLM(model=model, credential_provider=_Creds())
+        assert llm.context_window == 1_050_000
     for model in ("gpt-5.4-mini", "gpt-5.4", "gpt-5.5"):
         llm = OpenAICodexLLM(model=model, credential_provider=_Creds())
         assert llm.context_window == 256_000

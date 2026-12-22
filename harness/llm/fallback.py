@@ -11,7 +11,7 @@ Example::
     from harness.llm.anthropic import AnthropicLLM
     from harness.llm.fallback import FallbackLLM
 
-    primary = AnthropicLLM(model="claude-sonnet-4-6")
+    primary = AnthropicLLM(model="claude-sonnet-5-6")
     backup = OpenAILLM(model="gpt-4o-mini")
     llm = FallbackLLM([primary, backup])
 
