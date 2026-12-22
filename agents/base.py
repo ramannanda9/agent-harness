@@ -386,12 +386,20 @@ class BaseAgent:
         HUMAN_GUIDANCE BusEvent.
 
         Worst-case latency = time remaining in the current tool +
-        next-think duration. Guidance arriving after the LLM has already
-        emitted action="finish" is lost — the agent has decided it's done.
+        next-think duration. Guidance arriving after the last step began stays
+        queued: the agent's next run reads it, unless ``take_steering`` gets
+        there first.
         """
         if not text or not text.strip():
             return
         self._steering.put_nowait(text.strip())
+
+    def take_steering(self) -> list[str]:
+        """Remove and return the guidance no step has read yet, oldest first."""
+        unread = []
+        while not self._steering.empty():
+            unread.append(self._steering.get_nowait())
+        return unread
 
     async def _drain_steering(self, step: int) -> AsyncGenerator[BusEvent, None]:
         """Drain any queued guidance into WorkingMemory; yield one event each.

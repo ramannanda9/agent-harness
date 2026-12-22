@@ -14,7 +14,8 @@ What maps to what:
 - ``session/prompt`` -> one chat turn. A prompt that starts with a slash
   command runs the command instead. A prompt that arrives while a turn is
   running in the same session steers that turn (``PersistentAgent.steer``)
-  and answers when the turn ends.
+  and answers when the turn ends. Steering that came too late for the turn to
+  read runs as a follow-up turn; cancelling discards it.
 - ``session/cancel`` -> the turn's task is cancelled, as Esc does in the
   terminal: nothing from the cancelled turn is written to the session.
 - modes ``default`` / ``plan`` -> plan mode off / on.
@@ -167,6 +168,8 @@ class HarnessAcpAgent:
             try:
                 return schema.PromptResponse(stop_reason=await _outcome(task))
             finally:
+                # Every session shares one steering queue: leave nothing for the next.
+                self._app.take_steering()
                 if self._turns.get(session_id) is task:
                     del self._turns[session_id]
 
@@ -190,6 +193,18 @@ class HarnessAcpAgent:
         return None
 
     async def _run_turn(self, session_id: str, text: str) -> StopReason:
+        await self._chat(session_id, text)
+        # Steering sent during the last step was never read: answer it now.
+        while unread := self._app.take_steering():
+            text = "\n\n".join(unread)
+            await self._send(
+                session_id,
+                schema.SessionUpdateNotice(severity="info", title="Following up", description=text),
+            )
+            await self._chat(session_id, text)
+        return "end_turn"
+
+    async def _chat(self, session_id: str, text: str) -> None:
         mapper = EventMapper(self._app._coordinator.config.agent_id)
         self._active = (session_id, mapper)
         try:
@@ -203,7 +218,6 @@ class HarnessAcpAgent:
             raise
         finally:
             self._active = None
-        return "end_turn"
 
     async def _run_command(self, session_id: str, text: str) -> bool:
         command = text.split(maxsplit=1)[0].lower()

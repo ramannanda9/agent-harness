@@ -767,10 +767,15 @@ class PersistentAgent:
         """Guide the turn that is running now; it reads the text before its next step.
 
         A frontend calls this for a message typed while a turn runs, instead
-        of waiting for the turn to end. No turn running: the text is read at
-        the start of the next one.
+        of waiting for the turn to end. Text that arrives too late to be read
+        stays queued for the next turn, whichever session that is in; a
+        frontend serving several sessions calls ``take_steering`` between turns.
         """
         self._coordinator.steer(text)
+
+    def take_steering(self) -> list[str]:
+        """Remove and return the guidance no turn has read yet, oldest first."""
+        return self._coordinator.take_steering()
 
     @property
     def plan_approver(self) -> PlanApprover | None:

@@ -344,6 +344,56 @@ async def test_a_prompt_during_a_turn_steers_it(wire):
     assert any(n.title == "Steered" for n in client.of("notice"))
 
 
+async def _steer_during_the_last_step(conn, llm, session_id):
+    """Start a turn, hold its final step open, and send steering into it."""
+    turn = asyncio.create_task(conn.prompt(session_id=session_id, prompt=text("list files")))
+    while len(llm.react_calls) < 2:
+        await asyncio.sleep(0.01)
+    late = asyncio.create_task(conn.prompt(session_id=session_id, prompt=text("only hidden files")))
+    await asyncio.sleep(0.05)
+    return turn, late
+
+
+async def test_steering_too_late_to_be_read_runs_as_a_follow_up(wire):
+    llm = ScriptedLLM(call("shell", command="ls"))
+    llm.gate = asyncio.Event()
+    app = make_app(llm, gated=False)
+    client = Client()
+    async with wire(app, client) as conn:
+        a = (await conn.new_session(cwd="/tmp")).session_id
+        b = (await conn.new_session(cwd="/tmp")).session_id
+        turn, late = await _steer_during_the_last_step(conn, llm, a)
+        llm.gate.set()
+        replies = await asyncio.wait_for(asyncio.gather(turn, late), 5)
+        answered = len(llm.react_calls)
+        await asyncio.wait_for(conn.prompt(session_id=b, prompt=text("hello")), 5)
+
+    assert [r.stop_reason for r in replies] == ["end_turn", "end_turn"]
+    assert "only hidden files" in str(llm.react_calls[answered - 1])
+    assert (await app.session_state(a)).turn_count == 2, "the turn and its follow-up"
+    assert any(n.title == "Following up" for n in client.of("notice"))
+    assert "only hidden files" not in str(llm.react_calls[answered:]), "leaked to session b"
+
+
+async def test_cancelling_discards_steering_not_yet_read(wire):
+    llm = ScriptedLLM(call("shell", command="ls"))
+    llm.gate = asyncio.Event()
+    app = make_app(llm, gated=False)
+    async with wire(app, Client()) as conn:
+        a = (await conn.new_session(cwd="/tmp")).session_id
+        b = (await conn.new_session(cwd="/tmp")).session_id
+        turn, late = await _steer_during_the_last_step(conn, llm, a)
+        await conn.cancel(session_id=a)
+        replies = await asyncio.wait_for(asyncio.gather(turn, late), 5)
+        answered = len(llm.react_calls)
+        for session_id in (b, a):
+            await asyncio.wait_for(conn.prompt(session_id=session_id, prompt=text("hello")), 5)
+
+    assert [r.stop_reason for r in replies] == ["cancelled", "cancelled"]
+    assert len(llm.react_calls) == answered + 2
+    assert "only hidden files" not in str(llm.react_calls[answered:])
+
+
 async def test_steer_extension(wire):
     # Steering is read before the next step, so the held step must not be the last.
     llm = ScriptedLLM(call("shell", command="ls"), call("shell", command="pwd"))
