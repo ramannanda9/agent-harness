@@ -382,6 +382,12 @@ def test_context_window_resolves_via_lookup_table(monkeypatch):
     assert llm.context_window == 128_000
 
 
+def test_gpt6_series_context(monkeypatch):
+    for model in ("gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra"):
+        llm, _ = _build(monkeypatch, model=model)
+        assert llm.context_window == 1_050_000
+
+
 def test_gpt5_context_defaults_to_256k(monkeypatch):
     for model in ("gpt-5.4-mini", "gpt-5.4", "gpt-5.4-2026-03-05", "gpt-5.5"):
         llm, _ = _build(monkeypatch, model=model)

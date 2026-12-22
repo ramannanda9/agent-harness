@@ -120,10 +120,28 @@ async def test_default_model_and_context(monkeypatch):
     messages.next_response = _FakeMessage([_FakeContentBlock("ok")])
     llm = AnthropicLLM()
     await llm.complete(system=None, messages=[])
-    assert messages.calls[0]["model"] == "claude-sonnet-5-5"
+    assert messages.calls[0]["model"] == "claude-sonnet-5-6"
     assert llm.context_window == 1_000_000
-    assert llm.input_token_budget == 1_000_000 - 4096 - 512
+    assert llm.input_token_budget == 1_000_000 - 16_000 - 512
+    assert messages.calls[0]["max_tokens"] == 16_000
     assert AnthropicLLM(context_window=64_000).context_window == 64_000
+
+
+async def test_claude_5_series_context(monkeypatch, caplog):
+    _build(monkeypatch)
+    caplog.clear()
+    for model in (
+        "claude-fable-5-2",
+        "claude-opus-5-5",
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+        "claude-haiku-5-5",
+    ):
+        assert AnthropicLLM(model=model).context_window == 1_000_000
+    assert not caplog.records
+    # Older series aren't in the table: they warn, and need context_window=N.
+    assert AnthropicLLM(model="claude-sonnet-4-6").context_window == 8_000
+    assert "unknown model" in caplog.text
 
 
 @pytest.mark.parametrize(

@@ -98,7 +98,7 @@ def _sse(events: list[dict]) -> str:
 
 def test_build_payload_uses_anthropic_messages_shape():
     payload = _build_payload(
-        model="claude-sonnet-4-5",
+        model="claude-sonnet-5-6",
         system="sys",
         messages=[
             {"role": "system", "content": "ignored system"},
@@ -108,7 +108,7 @@ def test_build_payload_uses_anthropic_messages_shape():
         extra={"temperature": 0.2},
     )
 
-    assert payload["model"] == "claude-sonnet-4-5"
+    assert payload["model"] == "claude-sonnet-5-6"
     assert payload["max_tokens"] == 99
     assert payload["temperature"] == 0.2
     assert payload["system"][0]["text"].startswith("x-anthropic-billing-header:")
@@ -132,7 +132,7 @@ def test_cc_version_resolves_from_env(monkeypatch):
     """The billing header reflects CLAUDE_CODE_VERSION when set."""
     monkeypatch.setenv("CLAUDE_CODE_VERSION", "2.5.0-test")
     payload = _build_payload(
-        model="claude-sonnet-4-5",
+        model="claude-sonnet-5-6",
         system=None,
         messages=[{"role": "user", "content": "hi"}],
         max_tokens=99,
@@ -152,7 +152,7 @@ def test_cc_version_falls_back_to_installed_cli(monkeypatch):
     monkeypatch.setattr(cc_mod, "_installed_claude_version", lambda: "9.9.9")
 
     payload = _build_payload(
-        model="claude-sonnet-4-5",
+        model="claude-sonnet-5-6",
         system=None,
         messages=[{"role": "user", "content": "hi"}],
         max_tokens=99,
@@ -171,7 +171,7 @@ def test_cc_version_unknown_when_cli_absent_and_no_env(monkeypatch):
     monkeypatch.setattr(cc_mod, "_installed_claude_version", lambda: None)
 
     payload = _build_payload(
-        model="claude-sonnet-4-5",
+        model="claude-sonnet-5-6",
         system=None,
         messages=[{"role": "user", "content": "hi"}],
         max_tokens=99,
@@ -213,9 +213,9 @@ async def test_stream_complete_yields_deltas_incrementally(monkeypatch):
         chunks.append(delta)
 
     assert chunks == ["he", "llo"]
-    assert client.calls[0]["json"]["model"] == "claude-sonnet-5-5"
+    assert client.calls[0]["json"]["model"] == "claude-sonnet-5-6"
     assert llm.context_window == 1_000_000
-    assert llm.input_token_budget == 1_000_000 - 4096 - 512
+    assert llm.input_token_budget == 1_000_000 - 16_000 - 512
     assert llm.last_usage == {
         "tokens_in": 5,
         "tokens_out": 6,
@@ -241,7 +241,7 @@ async def test_stream_complete_maps_reasoning_effort_to_output_config():
     )
     client = _Client([_StreamResponse(200, body), _StreamResponse(200, body)])
     llm = ClaudeCodeLLM(
-        model="claude-sonnet-4-6",
+        model="claude-sonnet-5-6",
         credential_provider=_Creds(),
         base_url="https://api.anthropic.com",
         http_client=client,
@@ -274,7 +274,7 @@ async def test_stream_complete_refreshes_creds_on_401():
     client = _Client([_StreamResponse(401, ""), _StreamResponse(200, body)])
     creds = _Creds()
     llm = ClaudeCodeLLM(
-        model="claude-sonnet-4-6",
+        model="claude-sonnet-5-6",
         credential_provider=creds,
         base_url="https://api.anthropic.com",
         http_client=client,
@@ -310,7 +310,7 @@ async def test_complete_collects_streamed_deltas():
     client = _Client([_StreamResponse(401, ""), _StreamResponse(200, body)])
     creds = _Creds()
     llm = ClaudeCodeLLM(
-        model="claude-sonnet-4-6",
+        model="claude-sonnet-5-6",
         credential_provider=creds,
         base_url="https://api.anthropic.com",
         http_client=client,
@@ -322,7 +322,7 @@ async def test_complete_collects_streamed_deltas():
     assert out["text"] == '{"action":"finish"}'
     assert out["usage"]["total_tokens"] == 11
     assert creds.calls == [False, True]
-    assert client.calls[1]["json"]["model"] == "claude-sonnet-4-6"
+    assert client.calls[1]["json"]["model"] == "claude-sonnet-5-6"
     assert client.calls[1]["json"]["stream"] is True
 
 
@@ -332,7 +332,7 @@ async def test_complete_collects_streamed_deltas():
 def test_prompt_caching_enabled_wraps_system_with_cache_control():
     """When prompt_caching=True (default), the system block has cache_control."""
     payload = _build_payload(
-        model="claude-sonnet-4-6",
+        model="claude-sonnet-5-6",
         system="You are a helpful agent.",
         messages=[{"role": "user", "content": "do stuff"}],
         max_tokens=100,
@@ -348,7 +348,7 @@ def test_prompt_caching_enabled_wraps_system_with_cache_control():
 def test_prompt_caching_disabled_system_is_plain_string_block():
     """When prompt_caching=False, the system block has no cache_control."""
     payload = _build_payload(
-        model="claude-sonnet-4-6",
+        model="claude-sonnet-5-6",
         system="You are a helpful agent.",
         messages=[{"role": "user", "content": "do stuff"}],
         max_tokens=100,
@@ -364,7 +364,7 @@ def test_prompt_caching_empty_system_no_system_field_in_request():
     """Empty/None system prompt -> only billing + identity blocks, no user block."""
     for system_val in (None, ""):
         payload = _build_payload(
-            model="claude-sonnet-4-6",
+            model="claude-sonnet-5-6",
             system=system_val,
             messages=[{"role": "user", "content": "hi"}],
             max_tokens=100,
@@ -381,7 +381,7 @@ def test_prompt_caching_empty_system_no_system_field_in_request():
 def test_prompt_caching_last_user_message_gets_cache_control():
     """When prompt_caching=True, the last user message content block gets cache_control."""
     payload = _build_payload(
-        model="claude-sonnet-4-6",
+        model="claude-sonnet-5-6",
         system="sys",
         messages=[
             {"role": "user", "content": "first turn"},
@@ -405,7 +405,7 @@ def test_prompt_caching_last_user_message_gets_cache_control():
 def test_prompt_caching_disabled_no_cache_control_on_user_messages():
     """When prompt_caching=False, no cache_control is injected into messages."""
     payload = _build_payload(
-        model="claude-sonnet-4-6",
+        model="claude-sonnet-5-6",
         system="sys",
         messages=[{"role": "user", "content": "do stuff"}],
         max_tokens=100,
@@ -440,7 +440,7 @@ async def test_json_mode_reminds_the_model_in_the_last_user_message():
     )
     client = _Client([_StreamResponse(200, body), _StreamResponse(200, body)])
     llm = ClaudeCodeLLM(
-        model="claude-sonnet-4-6",
+        model="claude-sonnet-5-6",
         credential_provider=_Creds(),
         base_url="https://api.anthropic.com",
         http_client=client,

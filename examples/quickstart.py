@@ -10,6 +10,7 @@ Shows:
   3. Wire memory (semantic + episodic)
   4. Run any goal — orchestrator handles planning, execution, memory
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -28,12 +29,13 @@ from memory.stores import InMemoryEpisodicStore, InMemorySemanticStore
 #           import anthropic
 #           client = anthropic.AsyncAnthropic()
 #           resp = await client.messages.create(
-#               model="claude-sonnet-4-6",
+#               model="claude-sonnet-5-6",
 #               max_tokens=1024,
 #               system=system or "",
 #               messages=messages,
 #           )
 #           return {"text": resp.content[0].text}
+
 
 class MockLLM:
     """Deterministic mock for local testing without API keys."""
@@ -43,9 +45,7 @@ class MockLLM:
 
     async def complete(self, system: str | None, messages: list[dict], **kwargs) -> dict:
         self._call_count += 1
-        last_user = next(
-            (m["content"] for m in reversed(messages) if m["role"] == "user"), ""
-        )
+        last_user = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
 
         # planner response
         if "decompose" in (system or "").lower() or "available agents" in (system or "").lower():
@@ -102,8 +102,10 @@ class MockLLM:
 
 # ── Mock Tool ─────────────────────────────────────────────────────────────────
 
+
 class EchoTool:
     """Minimal tool for testing — echoes its input."""
+
     name = "echo"
 
     async def execute(self, message: str = "") -> dict:
@@ -122,13 +124,13 @@ class EchoTool:
 
 # ── Wiring ────────────────────────────────────────────────────────────────────
 
+
 async def main() -> None:
     llm = MockLLM()
 
     # 1 — register tools
     tools = (
-        ToolRegistry()
-        .register(EchoTool())
+        ToolRegistry().register(EchoTool())
         # add real tools here:
         # .register(KubectlTool())
         # .register(DatadogQueryTool())
@@ -138,20 +140,24 @@ async def main() -> None:
     # 2 — register agents (config-driven, no subclassing)
     agents = (
         AgentRegistry()
-        .register(AgentConfig(
-            agent_id="analyst",
-            role="analyses problems and extracts key facts",
-            system_prompt="You are an expert analyst. Investigate thoroughly.",
-            allowed_tools=["echo"],
-            max_steps=5,
-        ))
-        .register(AgentConfig(
-            agent_id="reporter",
-            role="synthesises findings into clear reports",
-            system_prompt="You are a technical writer. Produce clear, concise reports.",
-            allowed_tools=["echo"],
-            max_steps=3,
-        ))
+        .register(
+            AgentConfig(
+                agent_id="analyst",
+                role="analyses problems and extracts key facts",
+                system_prompt="You are an expert analyst. Investigate thoroughly.",
+                allowed_tools=["echo"],
+                max_steps=5,
+            )
+        )
+        .register(
+            AgentConfig(
+                agent_id="reporter",
+                role="synthesises findings into clear reports",
+                system_prompt="You are a technical writer. Produce clear, concise reports.",
+                allowed_tools=["echo"],
+                max_steps=3,
+            )
+        )
         # add new domain agents here:
         # .register(AgentConfig(
         #     agent_id="diagnosis",
@@ -186,9 +192,7 @@ async def main() -> None:
     print("=" * 60)
     print("Run 1: First goal (cold memory)")
     print("=" * 60)
-    result = await runtime.run(
-        "Investigate why GPU utilization dropped to 12% on worker-07"
-    )
+    result = await runtime.run("Investigate why GPU utilization dropped to 12% on worker-07")
     print(f"Answer:     {result['answer']}")
     print(f"Confidence: {result['confidence']}")
     print(f"Replans:    {result['replan_count']}")
@@ -198,9 +202,7 @@ async def main() -> None:
     print("=" * 60)
     print("Run 2: Different goal (episodic memory now populated)")
     print("=" * 60)
-    result2 = await runtime.run(
-        "Check data pipeline health for the feature store"
-    )
+    result2 = await runtime.run("Check data pipeline health for the feature store")
     print(f"Answer:     {result2['answer']}")
     print(f"Confidence: {result2['confidence']}")
 

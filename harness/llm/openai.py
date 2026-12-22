@@ -70,8 +70,9 @@ _GATEWAY_COST_HEADERS = (
 _SENTINEL: Any = object()
 
 
-# Context windows (input + output combined). GPT-6.1 Sol: 1,050,000 tokens.
-# https://developers.openai.com/api/docs/models/gpt-6.1-sol
+# Context windows (input + output combined). Every GPT-6 model: 1,050,000 tokens;
+# the prefix covers the series (gpt-6.1-sol, gpt-6.3-astra, gpt-6-luna, ...).
+# https://developers.openai.com/api/docs/models/all
 # Callers can override this for their deployment. OpenAI's
 # ``/v1/models`` endpoint does NOT expose this — we maintain a table and
 # fall back conservatively for unknowns. Users running new models should
@@ -80,7 +81,7 @@ _SENTINEL: Any = object()
 # Keep entries ordered with the most-specific prefixes first so the prefix
 # match in ``_lookup`` resolves the right cell.
 _OPENAI_CONTEXT_WINDOWS: dict[str, int] = {
-    "gpt-6.1-sol": 1_050_000,
+    "gpt-6": 1_050_000,
     "gpt-5.4-mini": 256_000,
     "gpt-5.4": 256_000,
     "gpt-5": 256_000,

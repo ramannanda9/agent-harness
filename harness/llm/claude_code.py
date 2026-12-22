@@ -52,7 +52,7 @@ class ClaudeCodeLLM:
         # Matches AnthropicLLM's bumped default. The original 1024 cap
         # clipped JSON-mode responses in long ReAct loops; 4096 keeps
         # headroom without blowing through per-call budgets.
-        max_tokens: int = 4096,
+        max_tokens: int = 16_000,
         http_client: Any | None = None,
         user_agent: str | None = None,
         betas: str = CLAUDE_CODE_BETAS,
@@ -76,7 +76,7 @@ class ClaudeCodeLLM:
             model
             or os.environ.get("CLAUDE_CODE_MODEL")
             or os.environ.get("ANTHROPIC_MODEL")
-            or "claude-sonnet-5-5"
+            or "claude-sonnet-5-6"
         )
         self._base_url = base_url.rstrip("/")
         self._timeout = request_timeout_seconds

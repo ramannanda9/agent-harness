@@ -216,7 +216,7 @@ def _build_llm(provider: str):
                 file=sys.stderr,
             )
             sys.exit(2)
-        model = os.environ.get("CLAUDE_CODE_MODEL", "claude-sonnet-5-5")
+        model = os.environ.get("CLAUDE_CODE_MODEL", "claude-sonnet-5-6")
         return ClaudeCodeLLM(model=model, auth_file=auth_file), f"claude-code:{model}"
 
     raise ValueError(f"unsupported provider: {provider}")

@@ -297,7 +297,7 @@ python examples/subscription_auth_demo.py claude-code
 from harness.llm.claude_code import ClaudeCodeLLM
 
 llm = ClaudeCodeLLM(
-    model="claude-sonnet-4-6",
+    model="claude-sonnet-5-6",
     auth_file="~/.agent-harness/auth/auth.json",
 )
 ```
@@ -343,7 +343,7 @@ limits, timeouts, or 5xx errors:
 from harness.llm.fallback import FallbackLLM
 
 llm = FallbackLLM([
-    AnthropicLLM(model="claude-sonnet-4-6"),   # primary
+    AnthropicLLM(model="claude-sonnet-5-6"),   # primary
     OpenAILLM(model="gpt-4o-mini"),            # backup
 ])
 runtime = AgentRuntime(..., llm=llm)
@@ -376,7 +376,7 @@ llm = RoutingLLM(
     routes={
         "default":      OpenAILLM(model="gpt-4o-mini"),
         "vision":       OpenAILLM(model="gpt-4o"),
-        "long_context": AnthropicLLM(model="claude-sonnet-4-6"),
+        "long_context": AnthropicLLM(model="claude-sonnet-5-6"),
     },
     selector=by_capability,
     default_route="default",
@@ -398,8 +398,8 @@ selector.
 `ClaudeCodeLLM` reads a `claude-code` OAuth entry, refreshes it automatically
 when expired, and retries once after `401`/`403`. This mirrors Pi's Claude
 Pro/Max extension approach rather than shelling out to the Claude CLI. The
-default model is `claude-sonnet-5-5`;
-set `CLAUDE_CODE_MODEL` or pass `model="claude-opus-4-7"` to choose another
+default model is `claude-sonnet-5-6`;
+set `CLAUDE_CODE_MODEL` or pass `model="claude-opus-5-6"` to choose another
 model.
 
 Both adapters stream incrementally — `stream_complete()` yields each
@@ -1409,15 +1409,15 @@ a string to `n` characters with a trailing `…`.
 `AgentConfig.working_memory_max_tokens` controls per-agent eviction. **Default
 is `None` — auto-derived from the LLM's context window at runtime** so the
 threshold adapts when you swap models (the 1.05M `gpt-6.1-sol` default gets ~836K of WM
-headroom; the 1M `claude-sonnet-5-5` default gets ~796K; a tiny 8K fallback gets ~6K).
+headroom; the 1M `claude-sonnet-5-6` default gets ~787K; a tiny 8K fallback gets ~6K).
 Concretely the WM compacts at `0.8 × llm.input_token_budget`, leaving 20%
 headroom for system prompt, memory context, tool schemas, and tokeniser
 variance.
 
 OpenAI adapters default to `gpt-6.1-sol`; Anthropic adapters default to
-`claude-sonnet-5-5`. Their context windows use the documented model limits:
-[1,050,000 tokens for GPT-6.1 Sol](https://developers.openai.com/api/docs/models/gpt-6.1-sol)
-and [1,000,000 for Sonnet 5.5](https://platform.claude.com/docs/en/models/sonnet-5-5/overview).
+`claude-sonnet-5-6`. Their context windows use the documented model limits:
+[1,050,000 tokens for the GPT-6 series](https://developers.openai.com/api/docs/models/all)
+and [1,000,000 for the Claude 5 series](https://platform.claude.com/docs/en/models/overview).
 OpenAI documents a separate 500K default for its Codex and ChatGPT Work apps;
 the harness uses the model maximum. Input budgets reserve output capacity
 and safety slack. Explicit model and context overrides remain supported.
@@ -1428,7 +1428,7 @@ properties driven by a per-provider lookup table. For models the table
 doesn't know (new releases, fine-tunes), pass `context_window=N` explicitly:
 
 ```python
-llm = OpenAILLM(model="gpt-6-preview", context_window=256_000)
+llm = OpenAILLM(model="gpt-7-preview", context_window=256_000)
 # or hard-cap WM independent of the LLM:
 AgentConfig(..., working_memory_max_tokens=16_000)
 ```
